@@ -6372,6 +6372,7 @@ interface ComparePathClassified {
 
 let compareOriginalDataset: CompareTravelNodeDataset | null = null;
 let compareUpdatedDataset: CompareTravelNodeDataset | null = null;
+let compareSingleMode: 'both' | 'original-only' | 'updated-only' = 'both';
 let compareLoading = false;
 let compareMatchedNodes: CompareNodeMatch[] = [];
 let compareMatchedByContinent = new Map<number, CompareNodeMatch[]>();
@@ -6583,25 +6584,31 @@ async function loadCompareDatasets(): Promise<void> {
 
   try {
     const datasets = await window.electronAPI.compare.getAvailableDatasets();
-    if (datasets.length < 2) {
-      showResult($compareLoadStatus, false, `Found ${datasets.length} dataset(s). Need at least 2 in sql export/.`);
-      return;
-    }
-
-    // Find Original and Updated by name convention
     const original = datasets.find(d => /original/i.test(d.name));
     const updated = datasets.find(d => /updated/i.test(d.name));
 
-    if (!original || !updated) {
-      showResult($compareLoadStatus, false, 'Expected "Original" and "Updated" folders in sql export/.');
+    if (!original && !updated) {
+      showResult($compareLoadStatus, false, 'Expected an "Original" or "Updated" folder in sql export/.');
       return;
     }
 
-    showResult($compareLoadStatus, true, 'Parsing Original...');
-    compareOriginalDataset = await window.electronAPI.compare.parseTravelNodes(original.path);
-
-    showResult($compareLoadStatus, true, 'Parsing Updated...');
-    compareUpdatedDataset = await window.electronAPI.compare.parseTravelNodes(updated.path);
+    if (original && updated) {
+      compareSingleMode = 'both';
+      showResult($compareLoadStatus, true, 'Parsing Original...');
+      compareOriginalDataset = await window.electronAPI.compare.parseTravelNodes(original.path);
+      showResult($compareLoadStatus, true, 'Parsing Updated...');
+      compareUpdatedDataset = await window.electronAPI.compare.parseTravelNodes(updated.path);
+    } else if (original) {
+      compareSingleMode = 'original-only';
+      showResult($compareLoadStatus, true, 'Parsing Original...');
+      compareOriginalDataset = await window.electronAPI.compare.parseTravelNodes(original.path);
+      compareUpdatedDataset = compareOriginalDataset;
+    } else {
+      compareSingleMode = 'updated-only';
+      showResult($compareLoadStatus, true, 'Parsing Updated...');
+      compareUpdatedDataset = await window.electronAPI.compare.parseTravelNodes(updated!.path);
+      compareOriginalDataset = compareUpdatedDataset;
+    }
 
     showResult($compareLoadStatus, true, 'Matching nodes...');
     buildCompareMatchData();
@@ -6610,9 +6617,19 @@ async function loadCompareDatasets(): Promise<void> {
     const updOnly = compareMatchedNodes.filter(m => m.matchType === 'updated-only').length;
     const common = compareMatchedNodes.filter(m => m.matchType === 'common').length;
 
-    showResult($compareLoadStatus, true, `Loaded! ${common} common, ${origOnly} removed, ${updOnly} added`);
+    if (compareSingleMode === 'both') {
+      showResult($compareLoadStatus, true, `Loaded! ${common} common, ${origOnly} removed, ${updOnly} added`);
+    } else {
+      const label = compareSingleMode === 'original-only' ? 'Original' : 'Updated';
+      showResult($compareLoadStatus, true, `Loaded ${label} only — ${common} nodes`);
+    }
     if ($compareStatusText) {
-      $compareStatusText.textContent = `Original: ${compareOriginalDataset.nodes.length} nodes, ${compareOriginalDataset.links.length} links | Updated: ${compareUpdatedDataset.nodes.length} nodes, ${compareUpdatedDataset.links.length} links`;
+      if (compareSingleMode === 'both') {
+        $compareStatusText.textContent = `Original: ${compareOriginalDataset.nodes.length} nodes, ${compareOriginalDataset.links.length} links | Updated: ${compareUpdatedDataset.nodes.length} nodes, ${compareUpdatedDataset.links.length} links`;
+      } else {
+        const label = compareSingleMode === 'original-only' ? 'Original' : 'Updated';
+        $compareStatusText.textContent = `${label} (single-dataset view): ${compareOriginalDataset.nodes.length} nodes, ${compareOriginalDataset.links.length} links`;
+      }
     }
 
     renderCompareStats();
@@ -6631,7 +6648,11 @@ async function loadCompareDatasets(): Promise<void> {
 async function loadComparePaths(source: 'original' | 'updated'): Promise<void> {
   if (comparePathsLoading) return;
   const datasets = await window.electronAPI.compare.getAvailableDatasets();
-  const ds = datasets.find(d => source === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
+  // In single-dataset mode, both 'original' and 'updated' sources resolve to the one available folder.
+  const effectiveSource = compareSingleMode === 'original-only' ? 'original'
+    : compareSingleMode === 'updated-only' ? 'updated'
+    : source;
+  const ds = datasets.find(d => effectiveSource === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
   if (!ds) return;
 
   comparePathsLoading = true;
@@ -6758,22 +6779,33 @@ function renderCompareStats(): void {
 
   const continentLabel = CONTINENT_BOUNDS[compareSelectedContinent]?.label || `Map ${compareSelectedContinent}`;
 
-  $compareStats.innerHTML = `
-    <div class="stat-row"><span class="stat-label">Original nodes</span><span class="stat-value">${compareOriginalDataset.nodes.length.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label">Updated nodes</span><span class="stat-value">${compareUpdatedDataset.nodes.length.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label">Original links</span><span class="stat-value">${compareOriginalDataset.links.length.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label">Updated links</span><span class="stat-value">${compareUpdatedDataset.links.length.toLocaleString()}</span></div>
-    <hr class="stat-divider" />
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">Common</span><span class="stat-value">${common.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span><span class="stat-value">${origOnly.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">Updated only</span><span class="stat-value">${updOnly.toLocaleString()}</span></div>
-    <div class="stat-row"><span class="stat-label">Avg position delta</span><span class="stat-value">${avgDist.toFixed(1)}</span></div>
-    <hr class="stat-divider" />
-    <div class="stat-row"><span class="stat-label">${continentLabel}</span><span class="stat-value">${currentNodes.length}</span></div>
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">  Common</span><span class="stat-value">${currentCommon}</span></div>
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">  Orig only</span><span class="stat-value">${currentOrigOnly}</span></div>
-    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">  Upd only</span><span class="stat-value">${currentUpdOnly}</span></div>
-  `;
+  if (compareSingleMode === 'both') {
+    $compareStats.innerHTML = `
+      <div class="stat-row"><span class="stat-label">Original nodes</span><span class="stat-value">${compareOriginalDataset.nodes.length.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label">Updated nodes</span><span class="stat-value">${compareUpdatedDataset.nodes.length.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label">Original links</span><span class="stat-value">${compareOriginalDataset.links.length.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label">Updated links</span><span class="stat-value">${compareUpdatedDataset.links.length.toLocaleString()}</span></div>
+      <hr class="stat-divider" />
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">Common</span><span class="stat-value">${common.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span><span class="stat-value">${origOnly.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">Updated only</span><span class="stat-value">${updOnly.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label">Avg position delta</span><span class="stat-value">${avgDist.toFixed(1)}</span></div>
+      <hr class="stat-divider" />
+      <div class="stat-row"><span class="stat-label">${continentLabel}</span><span class="stat-value">${currentNodes.length}</span></div>
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">  Common</span><span class="stat-value">${currentCommon}</span></div>
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">  Orig only</span><span class="stat-value">${currentOrigOnly}</span></div>
+      <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">  Upd only</span><span class="stat-value">${currentUpdOnly}</span></div>
+    `;
+  } else {
+    const label = compareSingleMode === 'original-only' ? 'Original' : 'Updated';
+    $compareStats.innerHTML = `
+      <div class="stat-row"><span class="stat-label">Mode</span><span class="stat-value">${label} only</span></div>
+      <div class="stat-row"><span class="stat-label">Nodes</span><span class="stat-value">${compareOriginalDataset.nodes.length.toLocaleString()}</span></div>
+      <div class="stat-row"><span class="stat-label">Links</span><span class="stat-value">${compareOriginalDataset.links.length.toLocaleString()}</span></div>
+      <hr class="stat-divider" />
+      <div class="stat-row"><span class="stat-label">${continentLabel}</span><span class="stat-value">${currentNodes.length}</span></div>
+    `;
+  }
 }
 
 // ── Compare Node Detail Panel ─────────────────────────────────────────────
