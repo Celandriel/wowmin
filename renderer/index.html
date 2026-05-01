@@ -42,8 +42,8 @@
       <button type="button" role="tab" class="tab" id="tab-btn-map" data-tab="map" aria-selected="false" aria-controls="tab-map" tabindex="-1" title="Live Map (Alt+6)">
         <span class="tab-icon">🗺</span> <span class="tab-label">Live Map</span>
       </button>
-      <button type="button" role="tab" class="tab" id="tab-btn-compare" data-tab="compare" aria-selected="false" aria-controls="tab-compare" tabindex="-1" title="Travel Node Compare">
-        <span class="tab-icon">↔</span> <span class="tab-label">Compare</span>
+      <button type="button" role="tab" class="tab" id="tab-btn-compare" data-tab="compare" aria-selected="false" aria-controls="tab-compare" tabindex="-1" title="Travel Node">
+        <span class="tab-icon">↔</span> <span class="tab-label">Travel Node</span>
       </button>
       <button type="button" role="tab" class="tab" id="tab-btn-economy" data-tab="economy" aria-selected="false" aria-controls="tab-economy" tabindex="-1" title="Economy (Alt+7)">
         <span class="tab-icon">💰</span> <span class="tab-label">Economy</span>
@@ -1304,8 +1304,24 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           <div class="card">
             <div class="card-header"><h3>Datasets</h3></div>
             <div class="card-body">
-              <button id="compare-load-btn" class="btn btn-accent" style="width:100%">Load Datasets</button>
+              <button id="compare-load-btn" class="btn btn-accent" style="width:100%">Load from sql export/</button>
               <div id="compare-load-status" class="action-result" style="margin-top:6px"></div>
+
+              <hr style="border-color:rgba(255,255,255,0.08);margin:10px 0" />
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">Or load from MySQL</div>
+              <div class="form-stack">
+                <label>Host <input type="text" id="compare-mysql-host" value="127.0.0.1" /></label>
+                <label>Port <input type="number" id="compare-mysql-port" value="3306" /></label>
+                <label>User <input type="text" id="compare-mysql-user" value="acore" /></label>
+                <label>Password <input type="password" id="compare-mysql-pass" /></label>
+                <label>Database <input type="text" id="compare-mysql-db" value="acore_playerbots" /></label>
+                <div class="btn-row" style="margin-top:6px">
+                  <button id="compare-mysql-connect-btn" class="btn btn-accent">Connect</button>
+                  <button id="compare-mysql-disconnect-btn" class="btn" disabled>Disconnect</button>
+                </div>
+                <div id="compare-mysql-status" class="action-result"></div>
+                <button id="compare-mysql-load-btn" class="btn btn-accent" disabled style="width:100%;margin-top:4px">Load from MySQL</button>
+              </div>
             </div>
           </div>
 
@@ -1395,7 +1411,7 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           <div id="compare-tooltip" class="map-tooltip hidden"></div>
         </div>
         <div class="compare-statusbar">
-          <span id="compare-status-text">Load datasets to begin comparison</span>
+          <span id="compare-status-text">Load datasets to begin</span>
         </div>
       </div>
 

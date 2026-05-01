@@ -4,7 +4,7 @@ import packageJson from '../package.json';
 import { SoapClient } from './soap-client';
 import { ConfigStore } from './config-store';
 import { getDbService, DatabaseService } from './database/db-service';
-import { SoapConfig, SoapResult, ConnectionProfile, DbConfig, DbConnectionState, QueryResult, FieldInfo, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, CharacterInventoryItemRow, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, TravelNodesRequest, TravelNodeLinksRequest, CompareDatasetInfo, CompareTravelNodeDataset, CompareTravelPathSet } from './types/electron';
+import { SoapConfig, SoapResult, ConnectionProfile, DbConfig, DbConnectionState, QueryResult, FieldInfo, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, CharacterInventoryItemRow, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, TravelNodesRequest, TravelNodeLinksRequest, CompareDatasetInfo, CompareTravelNodeDataset, CompareTravelNode, CompareTravelNodeLink, CompareTravelPathSet } from './types/electron';
 import { inspectRemoteLogs, readRemoteLogTail } from './log-monitor-service';
 import { discoverDatasets, parseDatasetDirectory, parsePathsFromDirectory } from './sql-travel-parser';
 
@@ -17,6 +17,7 @@ let configStore: ConfigStore | null = null;
 const dbService = getDbService();
 const mapDbService = new DatabaseService();
 const economyDbService = new DatabaseService();
+const compareDbService = new DatabaseService();
 const UPDATE_CACHE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_GITHUB_REPO = 'scarecr0w12/wowmin';
 
@@ -1368,6 +1369,68 @@ ipcMain.handle('compare:parseTravelNodes', (_event, datasetPath: string): Compar
 
 ipcMain.handle('compare:parseTravelPaths', (_event, datasetPath: string): CompareTravelPathSet => {
   return parsePathsFromDirectory(datasetPath);
+});
+
+ipcMain.handle('compare:connect', async (_event, config: DbConfig): Promise<DbConnectionState> => {
+  try {
+    const result = await compareDbService.connect(config);
+    if (result.success) {
+      return { connected: true, database: config.database, error: null };
+    }
+    return { connected: false, database: null, error: result.message };
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    return { connected: false, database: null, error: errorMessage };
+  }
+});
+
+ipcMain.handle('compare:disconnect', async (): Promise<void> => {
+  await compareDbService.disconnect();
+});
+
+ipcMain.handle('compare:loadFromMysql', async (): Promise<CompareTravelNodeDataset> => {
+  const dbName = compareDbService.config?.database || 'MySQL';
+  const nodesResult = await compareDbService.query<CompareTravelNode>(
+    'SELECT id, name, map_id, x, y, z, COALESCE(linked, 0) AS linked FROM playerbots_travelnode',
+  );
+  const linksResult = await compareDbService.query<CompareTravelNodeLink>(
+    `SELECT node_id, to_node_id, type, object, distance, swim_distance, extra_cost,
+            calculated, max_creature_0, max_creature_1, max_creature_2
+       FROM playerbots_travelnode_link`,
+  );
+  return {
+    name: dbName,
+    nodes: nodesResult.rows || [],
+    links: linksResult.rows || [],
+  };
+});
+
+ipcMain.handle('compare:loadPathsFromMysql', async (): Promise<CompareTravelPathSet> => {
+  const result = await compareDbService.query<{
+    node_id: number;
+    to_node_id: number;
+    nr: number;
+    map_id: number;
+    x: number;
+    y: number;
+    z: number;
+  }>(
+    `SELECT node_id, to_node_id, nr, map_id, x, y, z
+       FROM playerbots_travelnode_path
+       ORDER BY node_id, to_node_id, nr`,
+  );
+  const paths: CompareTravelPathSet = {};
+  for (const row of result.rows || []) {
+    const key = `${Number(row.node_id)}-${Number(row.to_node_id)}`;
+    if (!paths[key]) paths[key] = [];
+    paths[key].push({
+      map_id: Number(row.map_id),
+      x: Number(row.x),
+      y: Number(row.y),
+      z: Number(row.z),
+    });
+  }
+  return paths;
 });
 
 // ── App lifecycle ─────────────────────────────────────────────

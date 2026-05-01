@@ -94,6 +94,14 @@ const electronAPI = {
       ipcRenderer.invoke('compare:parseTravelNodes', datasetPath),
     parseTravelPaths: (datasetPath: string): Promise<CompareTravelPathSet> =>
       ipcRenderer.invoke('compare:parseTravelPaths', datasetPath),
+    connect: (config: DbConfig): Promise<DbConnectionState> =>
+      ipcRenderer.invoke('compare:connect', config),
+    disconnect: (): Promise<void> =>
+      ipcRenderer.invoke('compare:disconnect'),
+    loadFromMysql: (): Promise<CompareTravelNodeDataset> =>
+      ipcRenderer.invoke('compare:loadFromMysql'),
+    loadPathsFromMysql: (): Promise<CompareTravelPathSet> =>
+      ipcRenderer.invoke('compare:loadPathsFromMysql'),
   },
 
   economy: {

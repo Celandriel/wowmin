@@ -6373,6 +6373,7 @@ interface ComparePathClassified {
 let compareOriginalDataset: CompareTravelNodeDataset | null = null;
 let compareUpdatedDataset: CompareTravelNodeDataset | null = null;
 let compareSingleMode: 'both' | 'original-only' | 'updated-only' = 'both';
+let compareDataSource: 'files' | 'mysql' | null = null;
 let compareLoading = false;
 let compareMatchedNodes: CompareNodeMatch[] = [];
 let compareMatchedByContinent = new Map<number, CompareNodeMatch[]>();
@@ -6427,6 +6428,17 @@ const $compareTooltip = $<HTMLElement>('compare-tooltip');
 const $compareZoomOutBtn = $<HTMLButtonElement>('compare-zoom-out-btn');
 const $compareZoomInBtn = $<HTMLButtonElement>('compare-zoom-in-btn');
 const $compareZoomResetBtn = $<HTMLButtonElement>('compare-zoom-reset-btn');
+const $compareMysqlHost = $<HTMLInputElement>('compare-mysql-host');
+const $compareMysqlPort = $<HTMLInputElement>('compare-mysql-port');
+const $compareMysqlUser = $<HTMLInputElement>('compare-mysql-user');
+const $compareMysqlPass = $<HTMLInputElement>('compare-mysql-pass');
+const $compareMysqlDb = $<HTMLInputElement>('compare-mysql-db');
+const $compareMysqlConnectBtn = $<HTMLButtonElement>('compare-mysql-connect-btn');
+const $compareMysqlDisconnectBtn = $<HTMLButtonElement>('compare-mysql-disconnect-btn');
+const $compareMysqlStatus = $<HTMLElement>('compare-mysql-status');
+const $compareMysqlLoadBtn = $<HTMLButtonElement>('compare-mysql-load-btn');
+
+let compareMysqlConnected = false;
 
 // ── Compare Matching Algorithm ────────────────────────────────────────────
 
@@ -6609,6 +6621,9 @@ async function loadCompareDatasets(): Promise<void> {
       compareUpdatedDataset = await window.electronAPI.compare.parseTravelNodes(updated!.path);
       compareOriginalDataset = compareUpdatedDataset;
     }
+    compareDataSource = 'files';
+    compareOriginalPaths = null;
+    compareUpdatedPaths = null;
 
     showResult($compareLoadStatus, true, 'Matching nodes...');
     buildCompareMatchData();
@@ -6647,27 +6662,43 @@ async function loadCompareDatasets(): Promise<void> {
 
 async function loadComparePaths(source: 'original' | 'updated'): Promise<void> {
   if (comparePathsLoading) return;
-  const datasets = await window.electronAPI.compare.getAvailableDatasets();
-  // In single-dataset mode, both 'original' and 'updated' sources resolve to the one available folder.
-  const effectiveSource = compareSingleMode === 'original-only' ? 'original'
-    : compareSingleMode === 'updated-only' ? 'updated'
-    : source;
-  const ds = datasets.find(d => effectiveSource === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
-  if (!ds) return;
+
+  const statusEl = compareDataSource === 'mysql' ? $compareMysqlStatus : $compareLoadStatus;
 
   comparePathsLoading = true;
-  if ($compareLoadStatus) showResult($compareLoadStatus, true, `Loading ${source} paths (this may take a moment)...`);
+  if (statusEl) showResult(statusEl, true, `Loading ${source} paths (this may take a moment)...`);
 
   try {
-    const paths = await window.electronAPI.compare.parseTravelPaths(ds.path);
+    let paths: CompareTravelPathSet;
+    if (compareDataSource === 'mysql') {
+      paths = await window.electronAPI.compare.loadPathsFromMysql();
+    } else {
+      const datasets = await window.electronAPI.compare.getAvailableDatasets();
+      // In single-dataset mode, both 'original' and 'updated' sources resolve to the one available folder.
+      const effectiveSource = compareSingleMode === 'original-only' ? 'original'
+        : compareSingleMode === 'updated-only' ? 'updated'
+        : source;
+      const ds = datasets.find(d => effectiveSource === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
+      if (!ds) {
+        comparePathsLoading = false;
+        return;
+      }
+      paths = await window.electronAPI.compare.parseTravelPaths(ds.path);
+    }
+
     if (source === 'original') compareOriginalPaths = paths;
     else compareUpdatedPaths = paths;
+    if (compareSingleMode !== 'both') {
+      // Mirror the single dataset to both slots so toggles for either side work.
+      compareOriginalPaths = paths;
+      compareUpdatedPaths = paths;
+    }
     const count = Object.keys(paths).length;
-    showResult($compareLoadStatus, true, `Loaded ${count} ${source} path routes`);
+    if (statusEl) showResult(statusEl, true, `Loaded ${count} ${source} path routes`);
     buildComparePathClassification();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    showResult($compareLoadStatus, false, `Error loading ${source} paths: ${msg}`);
+    if (statusEl) showResult(statusEl, false, `Error loading ${source} paths: ${msg}`);
   } finally {
     comparePathsLoading = false;
     renderCompareCanvas();
@@ -7235,6 +7266,82 @@ function findCompareNodeAtPoint(canvasX: number, canvasY: number): CompareNodeMa
 // ── Compare Event Handlers ────────────────────────────────────────────────
 
 $compareLoadBtn?.addEventListener('click', () => { void loadCompareDatasets(); });
+
+async function connectCompareMysql(): Promise<void> {
+  if (!$compareMysqlHost || !$compareMysqlPort || !$compareMysqlUser || !$compareMysqlPass || !$compareMysqlDb) return;
+  const config: DbConfig = {
+    host: $compareMysqlHost.value.trim() || '127.0.0.1',
+    port: Number($compareMysqlPort.value) || 3306,
+    username: $compareMysqlUser.value.trim() || 'acore',
+    password: $compareMysqlPass.value,
+    database: $compareMysqlDb.value.trim() || 'acore_playerbots',
+  };
+  if ($compareMysqlConnectBtn) $compareMysqlConnectBtn.disabled = true;
+  if ($compareMysqlStatus) showResult($compareMysqlStatus, true, `Connecting to ${config.database}...`);
+  try {
+    const result = await window.electronAPI.compare.connect(config);
+    compareMysqlConnected = result.connected;
+    if (result.connected) {
+      if ($compareMysqlStatus) showResult($compareMysqlStatus, true, `Connected to ${result.database}`);
+      if ($compareMysqlConnectBtn) $compareMysqlConnectBtn.disabled = true;
+      if ($compareMysqlDisconnectBtn) $compareMysqlDisconnectBtn.disabled = false;
+      if ($compareMysqlLoadBtn) $compareMysqlLoadBtn.disabled = false;
+    } else {
+      if ($compareMysqlStatus) showResult($compareMysqlStatus, false, result.error || 'Connection failed');
+      if ($compareMysqlConnectBtn) $compareMysqlConnectBtn.disabled = false;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if ($compareMysqlStatus) showResult($compareMysqlStatus, false, `Error: ${msg}`);
+    if ($compareMysqlConnectBtn) $compareMysqlConnectBtn.disabled = false;
+  }
+}
+
+async function disconnectCompareMysql(): Promise<void> {
+  try {
+    await window.electronAPI.compare.disconnect();
+  } catch {
+    // ignore
+  }
+  compareMysqlConnected = false;
+  if ($compareMysqlStatus) showResult($compareMysqlStatus, true, 'Disconnected');
+  if ($compareMysqlConnectBtn) $compareMysqlConnectBtn.disabled = false;
+  if ($compareMysqlDisconnectBtn) $compareMysqlDisconnectBtn.disabled = true;
+  if ($compareMysqlLoadBtn) $compareMysqlLoadBtn.disabled = true;
+}
+
+async function loadCompareFromMysql(): Promise<void> {
+  if (!compareMysqlConnected || compareLoading) return;
+  compareLoading = true;
+  if ($compareMysqlLoadBtn) $compareMysqlLoadBtn.disabled = true;
+  if ($compareMysqlStatus) showResult($compareMysqlStatus, true, 'Querying playerbots_travelnode...');
+  try {
+    const dataset = await window.electronAPI.compare.loadFromMysql();
+    compareSingleMode = 'updated-only';
+    compareOriginalDataset = dataset;
+    compareUpdatedDataset = dataset;
+    compareDataSource = 'mysql';
+    compareOriginalPaths = null;
+    compareUpdatedPaths = null;
+    buildCompareMatchData();
+    if ($compareMysqlStatus) showResult($compareMysqlStatus, true, `Loaded ${dataset.nodes.length} nodes, ${dataset.links.length} links`);
+    if ($compareStatusText) {
+      $compareStatusText.textContent = `${dataset.name} (MySQL): ${dataset.nodes.length} nodes, ${dataset.links.length} links`;
+    }
+    renderCompareStats();
+    renderCompareCanvas();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if ($compareMysqlStatus) showResult($compareMysqlStatus, false, `Error: ${msg}`);
+  } finally {
+    compareLoading = false;
+    if ($compareMysqlLoadBtn) $compareMysqlLoadBtn.disabled = !compareMysqlConnected;
+  }
+}
+
+$compareMysqlConnectBtn?.addEventListener('click', () => { void connectCompareMysql(); });
+$compareMysqlDisconnectBtn?.addEventListener('click', () => { void disconnectCompareMysql(); });
+$compareMysqlLoadBtn?.addEventListener('click', () => { void loadCompareFromMysql(); });
 
 // Continent selector
 document.querySelectorAll<HTMLButtonElement>('.compare-continent-btn').forEach((btn) => {
