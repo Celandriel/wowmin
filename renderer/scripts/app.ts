@@ -2,7 +2,7 @@
 import { ts, escapeHtml, showResult, debounce, getMapName, getZoneName, CLASS_COLORS, RACE_ICONS, RACE_NAMES, CLASS_NAMES } from './utils/helpers';
 import { CONTINENT_BOUNDS, worldToCanvas } from './utils/map-coords';
 import { AppState, createInitialState, PlayerInfo } from './types/state';
-import type { ConnectionProfile, DbConfig, SoapConfig, UpdateCheckResult, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LlmConfig, LlmTaskType, LlmChatContext, QueryResult, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow } from '../../src/types/electron';
+import type { ConnectionProfile, DbConfig, SoapConfig, UpdateCheckResult, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, QueryResult, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, CompareTravelNode, CompareTravelNodeLink, CompareTravelNodeDataset, CompareTravelPathSet } from '../../src/types/electron';
 import { bindInventoryTableTooltips, formatInventoryLocation, ITEM_QUALITY_COLOR } from './inventory/wow-item-tooltip';
 
 // ── Application State ────────────────────────────────────────────────────
@@ -530,7 +530,7 @@ async function refreshUpdateStatus(force = false): Promise<void> {
 }
 
 // ── Main tab navigation ─────────────────────────────────────────────────────
-const MAIN_TAB_ORDER = ['dashboard', 'players', 'accounts', 'tickets', 'database', 'map', 'economy', 'logs', 'console'] as const;
+const MAIN_TAB_ORDER = ['dashboard', 'players', 'accounts', 'tickets', 'database', 'map', 'compare', 'economy', 'logs', 'console'] as const;
 type MainTabId = (typeof MAIN_TAB_ORDER)[number];
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -5304,6 +5304,8 @@ const $mapZoomOutBtn      = $<HTMLButtonElement>('map-zoom-out-btn');
 const $mapZoomInBtn       = $<HTMLButtonElement>('map-zoom-in-btn');
 const $mapZoomResetBtn    = $<HTMLButtonElement>('map-zoom-reset-btn');
 const $mapInteractionHint = $<HTMLElement>('map-interaction-hint');
+const $mapShowTravelNodes = $<HTMLInputElement>('map-show-travel-nodes');
+const $mapShowTravelLinks = $<HTMLInputElement>('map-show-travel-links');
 
 let mapAllPlayers: MapPlayerPosition[] = [];
 const mapImageCache = new Map<number, HTMLImageElement | 'failed'>();
@@ -5311,6 +5313,20 @@ let mapSelectedPlayerName: string | null = null;
 let mapSelectedBotWaypoint: MapBotWaypoint | null = null;
 let mapSelectedBotWaypointLoading = false;
 let mapSelectedBotWaypointRequestToken = 0;
+// Travel node overlay state
+let mapTravelNodes: TravelNode[] = [];
+let mapTravelNodeLinks: TravelNodeLink[] = [];
+let mapTravelNodesLoading = false;
+// Build a lookup by node id for fast link rendering
+let mapTravelNodeById = new Map<number, TravelNode>();
+
+const LINK_TYPE_COLORS: Record<number, string> = {
+  1: 'rgba(100, 200, 255, 0.35)',   // walk — light blue
+  2: 'rgba(200, 100, 255, 0.6)',    // portal — purple
+  3: 'rgba(255, 200, 50, 0.6)',     // transport — gold
+  4: 'rgba(50, 255, 100, 0.6)',     // flightPath — green
+  5: 'rgba(255, 100, 100, 0.6)',    // teleportSpell — red
+};
 const MAP_MIN_ZOOM = 0.1;
 const MAP_MAX_ZOOM = 50;
 const MAP_ZOOM_STEP = 1.2;
@@ -5390,6 +5406,48 @@ async function refreshSelectedBotWaypoint(): Promise<void> {
   mapSelectedBotWaypointLoading = false;
   renderMapCanvas();
   renderMapSelectedPanel();
+}
+
+// ── Travel node data loading ──────────────────────────────────────────────
+async function loadTravelData(): Promise<void> {
+  const showNodes = $mapShowTravelNodes?.checked;
+  const showLinks = $mapShowTravelLinks?.checked;
+  if (!showNodes && !showLinks) {
+    mapTravelNodes = [];
+    mapTravelNodeLinks = [];
+    mapTravelNodeById = new Map();
+    renderMapCanvas();
+    return;
+  }
+  if (!state.mapDbConnected) return;
+  mapTravelNodesLoading = true;
+  const mapId = state.mapSelectedContinent;
+  const playerbotsDatabase = $mapPlayerbotsDbName?.value.trim() || undefined;
+
+  try {
+    const [nodes, links] = await Promise.all([
+      window.electronAPI.map.getTravelNodes({ mapId, playerbotsDatabase }),
+      showLinks
+        ? window.electronAPI.map.getTravelNodeLinks({ mapId, playerbotsDatabase })
+        : Promise.resolve([]),
+    ]);
+    mapTravelNodes = nodes;
+    mapTravelNodeLinks = links;
+    mapTravelNodeById = new Map(nodes.map((n) => [n.id, n]));
+  } catch {
+    mapTravelNodes = [];
+    mapTravelNodeLinks = [];
+    mapTravelNodeById = new Map();
+  }
+  mapTravelNodesLoading = false;
+  renderMapCanvas();
+}
+
+function clearTravelData(): void {
+  mapTravelNodes = [];
+  mapTravelNodeLinks = [];
+  mapTravelNodeById = new Map();
+  mapTravelNodesLoading = false;
 }
 
 // ── Image preloading ───────────────────────────────────────────────────────
@@ -5664,6 +5722,7 @@ async function disconnectMapDb(): Promise<void> {
   mapAllPlayers = [];
   mapSelectedPlayerName = null;
   clearSelectedBotWaypoint();
+  clearTravelData();
   renderMapCanvas();
   renderMapPlayerList();
   renderMapSelectedPanel();
@@ -5775,6 +5834,52 @@ function renderMapCanvas(): void {
   if (!state.mapDbConnected) {
     ctx.restore();
     return;
+  }
+
+  // ── Travel links (drawn first, behind everything) ──────────────────────
+  if ($mapShowTravelLinks?.checked && mapTravelNodeLinks.length > 0) {
+    ctx.save();
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 1;
+    for (const link of mapTravelNodeLinks) {
+      const fromNode = mapTravelNodeById.get(link.node_id);
+      const toNode = mapTravelNodeById.get(link.to_node_id);
+      if (!fromNode || !toNode) continue;
+      const from = projectWorldToViewport({ position_x: fromNode.x, position_y: fromNode.y }, bounds, content);
+      const to = projectWorldToViewport({ position_x: toNode.x, position_y: toNode.y }, bounds, content);
+      ctx.strokeStyle = LINK_TYPE_COLORS[link.type] || 'rgba(100, 200, 255, 0.25)';
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ── Travel nodes (drawn behind player dots) ───────────────────────────
+  if ($mapShowTravelNodes?.checked && mapTravelNodes.length > 0) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    const nodeRadius = Math.max(2, 3 * state.mapZoom * 0.5);
+    for (const node of mapTravelNodes) {
+      const { x, y } = projectWorldToViewport({ position_x: node.x, position_y: node.y }, bounds, content);
+      ctx.beginPath();
+      ctx.arc(x, y, nodeRadius, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255, 180, 50, 0.7)';
+      ctx.fill();
+    }
+    // Show node names when zoomed in enough
+    if (state.mapZoom >= 2.5) {
+      ctx.fillStyle = 'rgba(255, 220, 150, 0.8)';
+      ctx.font = '9px sans-serif';
+      ctx.shadowColor = 'rgba(0,0,0,0.7)';
+      ctx.shadowBlur = 2;
+      for (const node of mapTravelNodes) {
+        const { x, y } = projectWorldToViewport({ position_x: node.x, position_y: node.y }, bounds, content);
+        ctx.fillText(node.name, x + nodeRadius + 3, y + 3);
+      }
+    }
+    ctx.restore();
   }
 
   const players = getMapFilteredPlayers();
@@ -6165,10 +6270,14 @@ $$<HTMLButtonElement>('.map-continent-btn').forEach((btn) => {
     resetMapZoom(false);
     mapSelectedPlayerName = null;
     clearSelectedBotWaypoint();
+    clearTravelData();
     if ($mapPlayerCount) $mapPlayerCount.textContent = `${getMapFilteredPlayers().length} on this map`;
     renderMapCanvas();
     renderMapPlayerList();
     renderMapSelectedPanel();
+    if ($mapShowTravelNodes?.checked || $mapShowTravelLinks?.checked) {
+      void loadTravelData();
+    }
   });
 });
 
@@ -6190,6 +6299,17 @@ $mapShowBotWaypoint?.addEventListener('change', () => {
 
 $mapPlayerbotsDbName?.addEventListener('change', () => {
   void refreshSelectedBotWaypoint();
+  if ($mapShowTravelNodes?.checked || $mapShowTravelLinks?.checked) {
+    void loadTravelData();
+  }
+});
+
+$mapShowTravelNodes?.addEventListener('change', () => {
+  void loadTravelData();
+});
+
+$mapShowTravelLinks?.addEventListener('change', () => {
+  void loadTravelData();
 });
 
 $mapFilterType?.addEventListener('change', () => {
@@ -6219,4 +6339,1030 @@ if (_mapWrapper) _mapResizeObserver.observe(_mapWrapper);
 // Initial blank render
 syncMapViewState();
 renderMapCanvas();
+
+// ══════════════════════════════════════════════════════════════════════════
+// ── Compare Tab ──────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════════
+
+// ── Compare Types ─────────────────────────────────────────────────────────
+
+interface CompareNodeMatch {
+  original: CompareTravelNode | null;
+  updated: CompareTravelNode | null;
+  matchType: 'original-only' | 'updated-only' | 'common';
+  distance: number;
+}
+
+interface CompareLinkClassified {
+  link: CompareTravelNodeLink;
+  source: 'original' | 'updated';
+  matchType: 'original-only' | 'updated-only' | 'common';
+  // For rendering: resolve the actual node positions from the source dataset
+  fromNode: CompareTravelNode;
+  toNode: CompareTravelNode;
+}
+
+interface ComparePathClassified {
+  key: string;  // "nodeId-toNodeId" in source dataset
+  source: 'original' | 'updated';
+  matchType: 'original-only' | 'updated-only' | 'common';
+}
+
+// ── Compare State ─────────────────────────────────────────────────────────
+
+let compareOriginalDataset: CompareTravelNodeDataset | null = null;
+let compareUpdatedDataset: CompareTravelNodeDataset | null = null;
+let compareLoading = false;
+let compareMatchedNodes: CompareNodeMatch[] = [];
+let compareMatchedByContinent = new Map<number, CompareNodeMatch[]>();
+let compareClassifiedLinks: CompareLinkClassified[] = [];
+let compareLinksByContinent = new Map<number, CompareLinkClassified[]>();
+let compareClassifiedPaths: ComparePathClassified[] = [];
+let comparePathsByContinent = new Map<number, ComparePathClassified[]>();
+
+let compareSelectedContinent = 0;
+let compareZoom = 1;
+let comparePanX = 0;
+let comparePanY = 0;
+let compareDragState: { startX: number; startY: number; startPanX: number; startPanY: number } | null = null;
+let compareSuppressClick = false;
+let compareSelectedNode: CompareNodeMatch | null = null;
+
+// Path data (loaded lazily)
+let compareOriginalPaths: CompareTravelPathSet | null = null;
+let compareUpdatedPaths: CompareTravelPathSet | null = null;
+let comparePathsLoading = false;
+
+const COMPARE_MIN_ZOOM = 0.1;
+const COMPARE_MAX_ZOOM = 50;
+const COMPARE_ZOOM_STEP = 1.2;
+
+// Colors
+const COMPARE_COLOR_ORIGINAL = 'rgba(255, 100, 80, 0.8)';
+const COMPARE_COLOR_UPDATED = 'rgba(80, 220, 255, 0.8)';
+const COMPARE_COLOR_COMMON = 'rgba(255, 220, 50, 0.8)';
+const COMPARE_LINK_ORIGINAL = 'rgba(255, 100, 80, 0.3)';
+const COMPARE_LINK_UPDATED = 'rgba(80, 220, 255, 0.3)';
+
+// ── Compare DOM References ────────────────────────────────────────────────
+
+const $compareCanvas = $<HTMLCanvasElement>('compare-canvas');
+const $compareLoadBtn = $<HTMLButtonElement>('compare-load-btn');
+const $compareLoadStatus = $<HTMLElement>('compare-load-status');
+const $compareShowOriginal = $<HTMLInputElement>('compare-show-original');
+const $compareShowUpdated = $<HTMLInputElement>('compare-show-updated');
+const $compareShowCommon = $<HTMLInputElement>('compare-show-common');
+const $compareShowCommonLinks = $<HTMLInputElement>('compare-show-common-links');
+const $compareShowOriginalLinks = $<HTMLInputElement>('compare-show-original-links');
+const $compareShowUpdatedLinks = $<HTMLInputElement>('compare-show-updated-links');
+const $compareShowCommonPaths = $<HTMLInputElement>('compare-show-common-paths');
+const $compareShowOriginalPaths = $<HTMLInputElement>('compare-show-original-paths');
+const $compareShowUpdatedPaths = $<HTMLInputElement>('compare-show-updated-paths');
+const $compareShowNames = $<HTMLInputElement>('compare-show-names');
+const $compareStats = $<HTMLElement>('compare-stats');
+const $compareNodeDetail = $<HTMLElement>('compare-node-detail');
+const $compareStatusText = $<HTMLElement>('compare-status-text');
+const $compareTooltip = $<HTMLElement>('compare-tooltip');
+const $compareZoomOutBtn = $<HTMLButtonElement>('compare-zoom-out-btn');
+const $compareZoomInBtn = $<HTMLButtonElement>('compare-zoom-in-btn');
+const $compareZoomResetBtn = $<HTMLButtonElement>('compare-zoom-reset-btn');
+
+// ── Compare Matching Algorithm ────────────────────────────────────────────
+
+function buildCompareMatchData(): void {
+  if (!compareOriginalDataset || !compareUpdatedDataset) return;
+
+  const originalByKey = new Map<string, CompareTravelNode[]>();
+  for (const node of compareOriginalDataset.nodes) {
+    const key = `${node.name.trim().toLowerCase()}|${node.map_id}`;
+    const list = originalByKey.get(key) || [];
+    list.push(node);
+    originalByKey.set(key, list);
+  }
+
+  const updatedByKey = new Map<string, CompareTravelNode[]>();
+  for (const node of compareUpdatedDataset.nodes) {
+    const key = `${node.name.trim().toLowerCase()}|${node.map_id}`;
+    const list = updatedByKey.get(key) || [];
+    list.push(node);
+    updatedByKey.set(key, list);
+  }
+
+  const matches: CompareNodeMatch[] = [];
+  const allKeys = new Set([...originalByKey.keys(), ...updatedByKey.keys()]);
+
+  for (const key of allKeys) {
+    const origNodes = originalByKey.get(key) || [];
+    const updNodes = updatedByKey.get(key) || [];
+
+    if (origNodes.length > 0 && updNodes.length > 0) {
+      const remaining = [...updNodes];
+      for (const orig of origNodes) {
+        if (remaining.length === 0) {
+          matches.push({ original: orig, updated: null, matchType: 'original-only', distance: 0 });
+          continue;
+        }
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < remaining.length; i++) {
+          const dx = orig.x - remaining[i].x;
+          const dy = orig.y - remaining[i].y;
+          const dz = orig.z - remaining[i].z;
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+        }
+        const matched = remaining.splice(bestIdx, 1)[0];
+        matches.push({ original: orig, updated: matched, matchType: 'common', distance: bestDist });
+      }
+      for (const upd of remaining) {
+        matches.push({ original: null, updated: upd, matchType: 'updated-only', distance: 0 });
+      }
+    } else if (origNodes.length > 0) {
+      for (const orig of origNodes) {
+        matches.push({ original: orig, updated: null, matchType: 'original-only', distance: 0 });
+      }
+    } else {
+      for (const upd of updNodes) {
+        matches.push({ original: null, updated: upd, matchType: 'updated-only', distance: 0 });
+      }
+    }
+  }
+
+  compareMatchedNodes = matches;
+
+  // Group by continent
+  compareMatchedByContinent = new Map();
+  for (const match of matches) {
+    const mapId = (match.original || match.updated)!.map_id;
+    const list = compareMatchedByContinent.get(mapId) || [];
+    list.push(match);
+    compareMatchedByContinent.set(mapId, list);
+  }
+
+  // Classify links: match between datasets using node name mapping
+  const origNodeById = new Map(compareOriginalDataset.nodes.map(n => [n.id, n]));
+  const updNodeById = new Map(compareUpdatedDataset.nodes.map(n => [n.id, n]));
+
+  // Build mapping from original node id -> matched updated node id (and vice versa)
+  const origIdToUpdId = new Map<number, number>();
+  const updIdToOrigId = new Map<number, number>();
+  for (const m of matches) {
+    if (m.matchType === 'common' && m.original && m.updated) {
+      origIdToUpdId.set(m.original.id, m.updated.id);
+      updIdToOrigId.set(m.updated.id, m.original.id);
+    }
+  }
+
+  // Create a "link key" using matched node names for comparison
+  // For original links, map both endpoints to updated IDs (if matched) to create a canonical key
+  function linkCanonicalKey(fromId: number, toId: number, source: 'original' | 'updated'): string | null {
+    if (source === 'original') {
+      const mFrom = origIdToUpdId.get(fromId);
+      const mTo = origIdToUpdId.get(toId);
+      if (mFrom !== undefined && mTo !== undefined) {
+        const a = Math.min(mFrom, mTo), b = Math.max(mFrom, mTo);
+        return `${a}-${b}`;
+      }
+    } else {
+      const a = Math.min(fromId, toId), b = Math.max(fromId, toId);
+      return `${a}-${b}`;
+    }
+    return null;
+  }
+
+  // Index updated links by canonical key
+  const updLinkKeys = new Set<string>();
+  for (const link of compareUpdatedDataset.links) {
+    const key = linkCanonicalKey(link.node_id, link.to_node_id, 'updated');
+    if (key) updLinkKeys.add(key);
+  }
+
+  compareClassifiedLinks = [];
+
+  // Classify original links
+  for (const link of compareOriginalDataset.links) {
+    const from = origNodeById.get(link.node_id);
+    const to = origNodeById.get(link.to_node_id);
+    if (!from || !to) continue;
+    const key = linkCanonicalKey(link.node_id, link.to_node_id, 'original');
+    const matchType = key && updLinkKeys.has(key) ? 'common' : 'original-only';
+    compareClassifiedLinks.push({ link, source: 'original', matchType, fromNode: from, toNode: to });
+  }
+
+  // Classify updated links
+  const origLinkKeys = new Set<string>();
+  for (const link of compareOriginalDataset.links) {
+    const key = linkCanonicalKey(link.node_id, link.to_node_id, 'original');
+    if (key) origLinkKeys.add(key);
+  }
+  for (const link of compareUpdatedDataset.links) {
+    const from = updNodeById.get(link.node_id);
+    const to = updNodeById.get(link.to_node_id);
+    if (!from || !to) continue;
+    const key = linkCanonicalKey(link.node_id, link.to_node_id, 'updated');
+    const matchType = key && origLinkKeys.has(key) ? 'common' : 'updated-only';
+    compareClassifiedLinks.push({ link, source: 'updated', matchType, fromNode: from, toNode: to });
+  }
+
+  // Group links by continent
+  compareLinksByContinent = new Map();
+  for (const cl of compareClassifiedLinks) {
+    const list = compareLinksByContinent.get(cl.fromNode.map_id) || [];
+    list.push(cl);
+    compareLinksByContinent.set(cl.fromNode.map_id, list);
+  }
+}
+
+// ── Compare Data Loading ──────────────────────────────────────────────────
+
+async function loadCompareDatasets(): Promise<void> {
+  if (compareLoading) return;
+  compareLoading = true;
+  if ($compareLoadBtn) $compareLoadBtn.disabled = true;
+  if ($compareLoadStatus) showResult($compareLoadStatus, true, 'Scanning for datasets...');
+
+  try {
+    const datasets = await window.electronAPI.compare.getAvailableDatasets();
+    if (datasets.length < 2) {
+      showResult($compareLoadStatus, false, `Found ${datasets.length} dataset(s). Need at least 2 in sql export/.`);
+      return;
+    }
+
+    // Find Original and Updated by name convention
+    const original = datasets.find(d => /original/i.test(d.name));
+    const updated = datasets.find(d => /updated/i.test(d.name));
+
+    if (!original || !updated) {
+      showResult($compareLoadStatus, false, 'Expected "Original" and "Updated" folders in sql export/.');
+      return;
+    }
+
+    showResult($compareLoadStatus, true, 'Parsing Original...');
+    compareOriginalDataset = await window.electronAPI.compare.parseTravelNodes(original.path);
+
+    showResult($compareLoadStatus, true, 'Parsing Updated...');
+    compareUpdatedDataset = await window.electronAPI.compare.parseTravelNodes(updated.path);
+
+    showResult($compareLoadStatus, true, 'Matching nodes...');
+    buildCompareMatchData();
+
+    const origOnly = compareMatchedNodes.filter(m => m.matchType === 'original-only').length;
+    const updOnly = compareMatchedNodes.filter(m => m.matchType === 'updated-only').length;
+    const common = compareMatchedNodes.filter(m => m.matchType === 'common').length;
+
+    showResult($compareLoadStatus, true, `Loaded! ${common} common, ${origOnly} removed, ${updOnly} added`);
+    if ($compareStatusText) {
+      $compareStatusText.textContent = `Original: ${compareOriginalDataset.nodes.length} nodes, ${compareOriginalDataset.links.length} links | Updated: ${compareUpdatedDataset.nodes.length} nodes, ${compareUpdatedDataset.links.length} links`;
+    }
+
+    renderCompareStats();
+    renderCompareCanvas();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showResult($compareLoadStatus, false, `Error: ${msg}`);
+  } finally {
+    compareLoading = false;
+    if ($compareLoadBtn) $compareLoadBtn.disabled = false;
+  }
+}
+
+// ── Compare Path Loading (lazy) ───────────────────────────────────────────
+
+async function loadComparePaths(source: 'original' | 'updated'): Promise<void> {
+  if (comparePathsLoading) return;
+  const datasets = await window.electronAPI.compare.getAvailableDatasets();
+  const ds = datasets.find(d => source === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
+  if (!ds) return;
+
+  comparePathsLoading = true;
+  if ($compareLoadStatus) showResult($compareLoadStatus, true, `Loading ${source} paths (this may take a moment)...`);
+
+  try {
+    const paths = await window.electronAPI.compare.parseTravelPaths(ds.path);
+    if (source === 'original') compareOriginalPaths = paths;
+    else compareUpdatedPaths = paths;
+    const count = Object.keys(paths).length;
+    showResult($compareLoadStatus, true, `Loaded ${count} ${source} path routes`);
+    buildComparePathClassification();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showResult($compareLoadStatus, false, `Error loading ${source} paths: ${msg}`);
+  } finally {
+    comparePathsLoading = false;
+    renderCompareCanvas();
+  }
+}
+
+function buildComparePathClassification(): void {
+  if (!compareOriginalDataset || !compareUpdatedDataset) return;
+
+  // Build original node id -> matched updated node id mapping (reuse from match data)
+  const origIdToUpdId = new Map<number, number>();
+  const updIdToOrigId = new Map<number, number>();
+  for (const m of compareMatchedNodes) {
+    if (m.matchType === 'common' && m.original && m.updated) {
+      origIdToUpdId.set(m.original.id, m.updated.id);
+      updIdToOrigId.set(m.updated.id, m.original.id);
+    }
+  }
+
+  const origNodeById = new Map(compareOriginalDataset.nodes.map(n => [n.id, n]));
+  const updNodeById = new Map(compareUpdatedDataset.nodes.map(n => [n.id, n]));
+
+  // Map path keys to canonical (updated-space) keys for matching
+  function pathCanonicalKey(nodeId: number, toNodeId: number, source: 'original' | 'updated'): string | null {
+    if (source === 'original') {
+      const mFrom = origIdToUpdId.get(nodeId);
+      const mTo = origIdToUpdId.get(toNodeId);
+      if (mFrom !== undefined && mTo !== undefined) {
+        const a = Math.min(mFrom, mTo), b = Math.max(mFrom, mTo);
+        return `${a}-${b}`;
+      }
+    } else {
+      const a = Math.min(nodeId, toNodeId), b = Math.max(nodeId, toNodeId);
+      return `${a}-${b}`;
+    }
+    return null;
+  }
+
+  // Build sets of canonical keys for each dataset's paths
+  const updPathCanonKeys = new Set<string>();
+  if (compareUpdatedPaths) {
+    for (const key of Object.keys(compareUpdatedPaths)) {
+      const [a, b] = key.split('-').map(Number);
+      const ck = pathCanonicalKey(a, b, 'updated');
+      if (ck) updPathCanonKeys.add(ck);
+    }
+  }
+  const origPathCanonKeys = new Set<string>();
+  if (compareOriginalPaths) {
+    for (const key of Object.keys(compareOriginalPaths)) {
+      const [a, b] = key.split('-').map(Number);
+      const ck = pathCanonicalKey(a, b, 'original');
+      if (ck) origPathCanonKeys.add(ck);
+    }
+  }
+
+  compareClassifiedPaths = [];
+
+  if (compareOriginalPaths) {
+    for (const key of Object.keys(compareOriginalPaths)) {
+      const [a, b] = key.split('-').map(Number);
+      const ck = pathCanonicalKey(a, b, 'original');
+      const matchType = ck && updPathCanonKeys.has(ck) ? 'common' : 'original-only';
+      compareClassifiedPaths.push({ key, source: 'original', matchType });
+    }
+  }
+
+  if (compareUpdatedPaths) {
+    for (const key of Object.keys(compareUpdatedPaths)) {
+      const [a, b] = key.split('-').map(Number);
+      const ck = pathCanonicalKey(a, b, 'updated');
+      const matchType = ck && origPathCanonKeys.has(ck) ? 'common' : 'updated-only';
+      compareClassifiedPaths.push({ key, source: 'updated', matchType });
+    }
+  }
+
+  // Group by continent using first waypoint's map_id
+  comparePathsByContinent = new Map();
+  for (const cp of compareClassifiedPaths) {
+    const pathSet = cp.source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
+    if (!pathSet) continue;
+    const waypoints = pathSet[cp.key];
+    if (!waypoints || waypoints.length === 0) continue;
+    const mapId = waypoints[0].map_id;
+    const list = comparePathsByContinent.get(mapId) || [];
+    list.push(cp);
+    comparePathsByContinent.set(mapId, list);
+  }
+}
+
+// ── Compare Stats Panel ───────────────────────────────────────────────────
+
+function renderCompareStats(): void {
+  if (!$compareStats || !compareOriginalDataset || !compareUpdatedDataset) return;
+
+  const origOnly = compareMatchedNodes.filter(m => m.matchType === 'original-only').length;
+  const updOnly = compareMatchedNodes.filter(m => m.matchType === 'updated-only').length;
+  const common = compareMatchedNodes.filter(m => m.matchType === 'common').length;
+
+  const currentNodes = compareMatchedByContinent.get(compareSelectedContinent) || [];
+  const currentOrigOnly = currentNodes.filter(m => m.matchType === 'original-only').length;
+  const currentUpdOnly = currentNodes.filter(m => m.matchType === 'updated-only').length;
+  const currentCommon = currentNodes.filter(m => m.matchType === 'common').length;
+
+  const commonWithDist = compareMatchedNodes.filter(m => m.matchType === 'common' && m.distance > 0);
+  const avgDist = commonWithDist.length > 0
+    ? commonWithDist.reduce((s, m) => s + m.distance, 0) / commonWithDist.length
+    : 0;
+
+  const continentLabel = CONTINENT_BOUNDS[compareSelectedContinent]?.label || `Map ${compareSelectedContinent}`;
+
+  $compareStats.innerHTML = `
+    <div class="stat-row"><span class="stat-label">Original nodes</span><span class="stat-value">${compareOriginalDataset.nodes.length.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label">Updated nodes</span><span class="stat-value">${compareUpdatedDataset.nodes.length.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label">Original links</span><span class="stat-value">${compareOriginalDataset.links.length.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label">Updated links</span><span class="stat-value">${compareUpdatedDataset.links.length.toLocaleString()}</span></div>
+    <hr class="stat-divider" />
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">Common</span><span class="stat-value">${common.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span><span class="stat-value">${origOnly.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">Updated only</span><span class="stat-value">${updOnly.toLocaleString()}</span></div>
+    <div class="stat-row"><span class="stat-label">Avg position delta</span><span class="stat-value">${avgDist.toFixed(1)}</span></div>
+    <hr class="stat-divider" />
+    <div class="stat-row"><span class="stat-label">${continentLabel}</span><span class="stat-value">${currentNodes.length}</span></div>
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_COMMON}">  Common</span><span class="stat-value">${currentCommon}</span></div>
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_ORIGINAL}">  Orig only</span><span class="stat-value">${currentOrigOnly}</span></div>
+    <div class="stat-row"><span class="stat-label" style="color:${COMPARE_COLOR_UPDATED}">  Upd only</span><span class="stat-value">${currentUpdOnly}</span></div>
+  `;
+}
+
+// ── Compare Node Detail Panel ─────────────────────────────────────────────
+
+function renderCompareNodeDetail(): void {
+  if (!$compareNodeDetail) return;
+
+  if (!compareSelectedNode) {
+    $compareNodeDetail.innerHTML = '<p class="placeholder">Click a node on the map</p>';
+    return;
+  }
+
+  const m = compareSelectedNode;
+  const node = m.original || m.updated!;
+  const name = escapeHtml(node.name);
+  let html = `<div class="detail-name">${name}</div>`;
+  html += `<div><span class="detail-label">Type: </span>`;
+  if (m.matchType === 'common') html += `<span style="color:${COMPARE_COLOR_COMMON}">Common</span>`;
+  else if (m.matchType === 'original-only') html += `<span style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span>`;
+  else html += `<span style="color:${COMPARE_COLOR_UPDATED}">Updated only</span>`;
+  html += `</div>`;
+
+  if (m.original) {
+    html += `<div class="detail-section"><strong>Original</strong> (id ${m.original.id})</div>`;
+    html += `<div class="detail-coord">Map ${m.original.map_id}: ${m.original.x.toFixed(1)}, ${m.original.y.toFixed(1)}, ${m.original.z.toFixed(1)}</div>`;
+    html += `<div><span class="detail-label">linked: </span>${m.original.linked}</div>`;
+  }
+
+  if (m.updated) {
+    html += `<div class="detail-section"><strong>Updated</strong> (id ${m.updated.id})</div>`;
+    html += `<div class="detail-coord">Map ${m.updated.map_id}: ${m.updated.x.toFixed(1)}, ${m.updated.y.toFixed(1)}, ${m.updated.z.toFixed(1)}</div>`;
+    html += `<div><span class="detail-label">linked: </span>${m.updated.linked}</div>`;
+  }
+
+  if (m.matchType === 'common' && m.distance > 0.1) {
+    html += `<div class="detail-section"><span class="detail-label">Position delta: </span>${m.distance.toFixed(1)} units</div>`;
+  }
+
+  // Link counts
+  if (compareOriginalDataset && m.original) {
+    const origLinks = compareOriginalDataset.links.filter(l => l.node_id === m.original!.id || l.to_node_id === m.original!.id).length;
+    html += `<div><span class="detail-label">Original links: </span>${origLinks}</div>`;
+  }
+  if (compareUpdatedDataset && m.updated) {
+    const updLinks = compareUpdatedDataset.links.filter(l => l.node_id === m.updated!.id || l.to_node_id === m.updated!.id).length;
+    html += `<div><span class="detail-label">Updated links: </span>${updLinks}</div>`;
+  }
+
+  $compareNodeDetail.innerHTML = html;
+}
+
+// ── Compare Viewport Helpers ──────────────────────────────────────────────
+
+function getCompareClampedPan(viewport: MapViewport, canvasWidth: number, canvasHeight: number, zoom = compareZoom, panX = comparePanX, panY = comparePanY): { x: number; y: number } {
+  const maxPanX = Math.max(0, (viewport.width * zoom - canvasWidth) / 2);
+  const maxPanY = Math.max(0, (viewport.height * zoom - canvasHeight) / 2);
+  return {
+    x: clamp(panX, -maxPanX, maxPanX),
+    y: clamp(panY, -maxPanY, maxPanY),
+  };
+}
+
+function isComparePannable(): boolean {
+  if (!$compareCanvas) return false;
+  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  if (!bounds) return false;
+  const W = $compareCanvas.width || $compareCanvas.clientWidth;
+  const H = $compareCanvas.height || $compareCanvas.clientHeight;
+  if (!W || !H) return false;
+  const frame = getMapViewport(W, H, bounds, compareSelectedContinent);
+  return frame.width * compareZoom - W > 0.5 || frame.height * compareZoom - H > 0.5;
+}
+
+function getCompareRenderLayout(W: number, H: number, bounds: (typeof CONTINENT_BOUNDS)[number], mapId: number): MapRenderLayout {
+  const frame = getMapViewport(W, H, bounds, mapId);
+  const zoom = clamp(compareZoom, COMPARE_MIN_ZOOM, COMPARE_MAX_ZOOM);
+  const pan = getCompareClampedPan(frame, W, H, zoom);
+  const contentWidth = frame.width * zoom;
+  const contentHeight = frame.height * zoom;
+  const centeredX = frame.x - (contentWidth - frame.width) / 2;
+  const centeredY = frame.y - (contentHeight - frame.height) / 2;
+  return {
+    frame,
+    content: { x: centeredX + pan.x, y: centeredY + pan.y, width: contentWidth, height: contentHeight },
+  };
+}
+
+function syncCompareViewState(W?: number, H?: number): void {
+  compareZoom = clamp(compareZoom, COMPARE_MIN_ZOOM, COMPARE_MAX_ZOOM);
+  if (W && H) {
+    const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+    if (bounds) {
+      const frame = getMapViewport(W, H, bounds, compareSelectedContinent);
+      const pan = getCompareClampedPan(frame, W, H);
+      comparePanX = pan.x;
+      comparePanY = pan.y;
+    }
+  }
+  if ($compareZoomResetBtn) {
+    $compareZoomResetBtn.textContent = compareZoom >= 10 ? `${Math.round(compareZoom)}x` : `${Math.round(compareZoom * 100)}%`;
+  }
+  if ($compareZoomOutBtn) $compareZoomOutBtn.disabled = compareZoom <= COMPARE_MIN_ZOOM + 0.001;
+  if ($compareZoomInBtn) $compareZoomInBtn.disabled = compareZoom >= COMPARE_MAX_ZOOM - 0.001;
+}
+
+function compareProjectToViewport(
+  posX: number, posY: number,
+  bounds: (typeof CONTINENT_BOUNDS)[number],
+  viewport: MapViewport,
+): { x: number; y: number } {
+  const point = worldToCanvas(posX, posY, bounds, viewport.width, viewport.height);
+  return { x: viewport.x + point.x, y: viewport.y + point.y };
+}
+
+function zoomCompare(nextZoom: number, anchorX?: number, anchorY?: number): void {
+  if (!$compareCanvas) return;
+  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  if (!bounds) return;
+
+  const targetZoom = clamp(nextZoom, COMPARE_MIN_ZOOM, COMPARE_MAX_ZOOM);
+  if (Math.abs(targetZoom - compareZoom) < 0.001) return;
+
+  const W = $compareCanvas.width || $compareCanvas.clientWidth;
+  const H = $compareCanvas.height || $compareCanvas.clientHeight;
+  if (!W || !H) return;
+
+  const currentLayout = getCompareRenderLayout(W, H, bounds, compareSelectedContinent);
+  const frame = currentLayout.frame;
+  const fallbackX = frame.x + frame.width / 2;
+  const fallbackY = frame.y + frame.height / 2;
+  const ax = clamp(anchorX ?? fallbackX, frame.x, frame.x + frame.width);
+  const ay = clamp(anchorY ?? fallbackY, frame.y, frame.y + frame.height);
+
+  const relX = (ax - currentLayout.content.x) / currentLayout.content.width;
+  const relY = (ay - currentLayout.content.y) / currentLayout.content.height;
+
+  compareZoom = targetZoom;
+  const newW = frame.width * targetZoom;
+  const newH = frame.height * targetZoom;
+  const centeredX = frame.x - (newW - frame.width) / 2;
+  const centeredY = frame.y - (newH - frame.height) / 2;
+  const newCX = ax - relX * newW;
+  const newCY = ay - relY * newH;
+  const pan = getCompareClampedPan(frame, W, H, targetZoom, newCX - centeredX, newCY - centeredY);
+  comparePanX = pan.x;
+  comparePanY = pan.y;
+
+  syncCompareViewState(W, H);
+  renderCompareCanvas();
+}
+
+// ── Compare Canvas Rendering ──────────────────────────────────────────────
+
+function renderCompareCanvas(): void {
+  if (!$compareCanvas) return;
+  const wrapper = $compareCanvas.parentElement;
+  if (!wrapper) return;
+
+  const rect = wrapper.getBoundingClientRect();
+  const W = Math.floor(rect.width) || 800;
+  const H = Math.floor(rect.height) || 500;
+  $compareCanvas.width = W;
+  $compareCanvas.height = H;
+
+  const ctx = $compareCanvas.getContext('2d');
+  if (!ctx) return;
+
+  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  if (!bounds) return;
+
+  syncCompareViewState(W, H);
+  const layout = getCompareRenderLayout(W, H, bounds, compareSelectedContinent);
+  const viewport = layout.frame;
+  const content = layout.content;
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#08111d';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(viewport.x, viewport.y, viewport.width, viewport.height);
+  ctx.clip();
+
+  // Background image
+  const cachedImg = mapImageCache.get(compareSelectedContinent);
+  const hasImage = cachedImg && cachedImg !== 'failed';
+  if (hasImage) {
+    ctx.drawImage(cachedImg as HTMLImageElement, content.x, content.y, content.width, content.height);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(content.x, content.y, content.width, content.height);
+  } else {
+    ctx.fillStyle = bounds.bgColor;
+    ctx.fillRect(content.x, content.y, content.width, content.height);
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 10; i++) {
+      const gx = content.x + (content.width / 10) * i;
+      ctx.beginPath(); ctx.moveTo(gx, content.y); ctx.lineTo(gx, content.y + content.height); ctx.stroke();
+      const gy = content.y + (content.height / 10) * i;
+      ctx.beginPath(); ctx.moveTo(content.x, gy); ctx.lineTo(content.x + content.width, gy); ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(255,255,255,0.07)';
+    ctx.font = `bold ${Math.min(36, content.width / 12)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(bounds.label, content.x + content.width / 2, content.y + content.height / 2 + 14);
+    ctx.textAlign = 'left';
+  }
+
+  if (!compareOriginalDataset || !compareUpdatedDataset) {
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.font = '13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Click "Load Datasets" to parse the SQL exports', viewport.x + viewport.width / 2, viewport.y + viewport.height / 2 + 52);
+    ctx.textAlign = 'left';
+    ctx.restore();
+    return;
+  }
+
+  // ── Draw links ──────────────────────────────────────────────────────────
+  const showCommonLinks = $compareShowCommonLinks?.checked;
+  const showOrigLinks = $compareShowOriginalLinks?.checked;
+  const showUpdLinks = $compareShowUpdatedLinks?.checked;
+
+  if (showCommonLinks || showOrigLinks || showUpdLinks) {
+    const links = compareLinksByContinent.get(compareSelectedContinent) || [];
+
+    ctx.save();
+    ctx.lineWidth = 1;
+    for (const cl of links) {
+      if (cl.matchType === 'common' && !showCommonLinks) continue;
+      if (cl.matchType === 'original-only' && !showOrigLinks) continue;
+      if (cl.matchType === 'updated-only' && !showUpdLinks) continue;
+      // For common links, only draw once (from the original source to avoid duplicates)
+      if (cl.matchType === 'common' && cl.source === 'updated') continue;
+
+      const p1 = compareProjectToViewport(cl.fromNode.x, cl.fromNode.y, bounds, content);
+      const p2 = compareProjectToViewport(cl.toNode.x, cl.toNode.y, bounds, content);
+      if (cl.matchType === 'common') ctx.strokeStyle = 'rgba(255, 220, 50, 0.35)';
+      else if (cl.matchType === 'original-only') ctx.strokeStyle = COMPARE_LINK_ORIGINAL;
+      else ctx.strokeStyle = COMPARE_LINK_UPDATED;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ── Draw paths (detailed waypoint polylines) ────────────────────────────
+  const showCommonPaths = $compareShowCommonPaths?.checked;
+  const showOrigPaths = $compareShowOriginalPaths?.checked;
+  const showUpdPaths = $compareShowUpdatedPaths?.checked;
+
+  if ((showCommonPaths || showOrigPaths || showUpdPaths) && (compareOriginalPaths || compareUpdatedPaths)) {
+    ctx.save();
+    ctx.lineWidth = 1;
+
+    const drawWaypoints = (pathSet: CompareTravelPathSet, key: string, color: string) => {
+      const waypoints = pathSet[key];
+      if (!waypoints || waypoints.length < 2) return;
+      if (waypoints[0].map_id !== compareSelectedContinent) return;
+
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      const p0 = compareProjectToViewport(waypoints[0].x, waypoints[0].y, bounds, content);
+      ctx.moveTo(p0.x, p0.y);
+      for (let i = 1; i < waypoints.length; i++) {
+        const p = compareProjectToViewport(waypoints[i].x, waypoints[i].y, bounds, content);
+        ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    };
+
+    // If classification is available, use it for common/orig-only/upd-only coloring
+    if (compareClassifiedPaths.length > 0) {
+      const continentPaths = comparePathsByContinent.get(compareSelectedContinent) || [];
+      for (const cp of continentPaths) {
+        if (cp.matchType === 'common' && !showCommonPaths) continue;
+        if (cp.matchType === 'original-only' && !showOrigPaths) continue;
+        if (cp.matchType === 'updated-only' && !showUpdPaths) continue;
+        // For common paths, only draw once (from original source)
+        if (cp.matchType === 'common' && cp.source === 'updated') continue;
+
+        const pathSet = cp.source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
+        if (!pathSet) continue;
+
+        const color = cp.matchType === 'common' ? 'rgba(255, 220, 50, 0.45)'
+          : cp.matchType === 'original-only' ? COMPARE_LINK_ORIGINAL
+          : COMPARE_LINK_UPDATED;
+        drawWaypoints(pathSet, cp.key, color);
+      }
+    } else {
+      // Fallback: draw all paths from each loaded dataset without classification
+      if (showOrigPaths && compareOriginalPaths) {
+        for (const key of Object.keys(compareOriginalPaths)) {
+          drawWaypoints(compareOriginalPaths, key, COMPARE_LINK_ORIGINAL);
+        }
+      }
+      if (showUpdPaths && compareUpdatedPaths) {
+        for (const key of Object.keys(compareUpdatedPaths)) {
+          drawWaypoints(compareUpdatedPaths, key, COMPARE_LINK_UPDATED);
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ── Draw nodes ──────────────────────────────────────────────────────────
+  const showOrig = $compareShowOriginal?.checked;
+  const showUpd = $compareShowUpdated?.checked;
+  const showCommon = $compareShowCommon?.checked;
+  const showNames = $compareShowNames?.checked || compareZoom >= 2.5;
+
+  const continentNodes = compareMatchedByContinent.get(compareSelectedContinent) || [];
+  const nodeRadius = Math.max(2, 3 * compareZoom * 0.5);
+
+  ctx.save();
+  ctx.shadowBlur = 0;
+
+  // Batch by type for fewer state changes
+  const groups: Array<{ matches: CompareNodeMatch[]; color: string }> = [];
+  if (showOrig) groups.push({ matches: continentNodes.filter(m => m.matchType === 'original-only'), color: COMPARE_COLOR_ORIGINAL });
+  if (showUpd) groups.push({ matches: continentNodes.filter(m => m.matchType === 'updated-only'), color: COMPARE_COLOR_UPDATED });
+  if (showCommon) groups.push({ matches: continentNodes.filter(m => m.matchType === 'common'), color: COMPARE_COLOR_COMMON });
+
+  for (const group of groups) {
+    ctx.fillStyle = group.color;
+    for (const m of group.matches) {
+      const node = m.original || m.updated!;
+      const { x, y } = compareProjectToViewport(node.x, node.y, bounds, content);
+      ctx.beginPath();
+      ctx.arc(x, y, nodeRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Selected node highlight
+  if (compareSelectedNode) {
+    const selNode = compareSelectedNode.original || compareSelectedNode.updated!;
+    if (selNode.map_id === compareSelectedContinent) {
+      const { x, y } = compareProjectToViewport(selNode.x, selNode.y, bounds, content);
+      ctx.beginPath();
+      ctx.arc(x, y, nodeRadius + 4, 0, Math.PI * 2);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // If common and positions differ, draw line between original and updated positions
+      if (compareSelectedNode.matchType === 'common' && compareSelectedNode.original && compareSelectedNode.updated && compareSelectedNode.distance > 1) {
+        const origPos = compareProjectToViewport(compareSelectedNode.original.x, compareSelectedNode.original.y, bounds, content);
+        const updPos = compareProjectToViewport(compareSelectedNode.updated.x, compareSelectedNode.updated.y, bounds, content);
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(origPos.x, origPos.y);
+        ctx.lineTo(updPos.x, updPos.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
+  }
+
+  // Node names
+  if (showNames) {
+    ctx.font = '9px sans-serif';
+    ctx.shadowColor = 'rgba(0,0,0,0.7)';
+    ctx.shadowBlur = 2;
+    for (const group of groups) {
+      ctx.fillStyle = group.color.replace(/[\d.]+\)$/, '0.9)');
+      for (const m of group.matches) {
+        const node = m.original || m.updated!;
+        const { x, y } = compareProjectToViewport(node.x, node.y, bounds, content);
+        ctx.fillText(node.name, x + nodeRadius + 3, y + 3);
+      }
+    }
+  }
+
+  ctx.restore();
+  ctx.restore(); // Clip
+}
+
+// ── Compare Hit Testing ───────────────────────────────────────────────────
+
+function findCompareNodeAtPoint(canvasX: number, canvasY: number): CompareNodeMatch | null {
+  if (!$compareCanvas) return null;
+  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  if (!bounds) return null;
+
+  const W = $compareCanvas.width;
+  const H = $compareCanvas.height;
+  const layout = getCompareRenderLayout(W, H, bounds, compareSelectedContinent);
+  const content = layout.content;
+
+  const continentNodes = compareMatchedByContinent.get(compareSelectedContinent) || [];
+  const hitRadius = Math.max(8, 5 * compareZoom * 0.5);
+  let closest: CompareNodeMatch | null = null;
+  let closestDist = Infinity;
+
+  const showOrig = $compareShowOriginal?.checked;
+  const showUpd = $compareShowUpdated?.checked;
+  const showCommon = $compareShowCommon?.checked;
+
+  for (const m of continentNodes) {
+    if (m.matchType === 'original-only' && !showOrig) continue;
+    if (m.matchType === 'updated-only' && !showUpd) continue;
+    if (m.matchType === 'common' && !showCommon) continue;
+
+    const node = m.original || m.updated!;
+    const { x, y } = compareProjectToViewport(node.x, node.y, bounds, content);
+    const dx = canvasX - x;
+    const dy = canvasY - y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < hitRadius && dist < closestDist) {
+      closestDist = dist;
+      closest = m;
+    }
+  }
+
+  return closest;
+}
+
+// ── Compare Event Handlers ────────────────────────────────────────────────
+
+$compareLoadBtn?.addEventListener('click', () => { void loadCompareDatasets(); });
+
+// Continent selector
+document.querySelectorAll<HTMLButtonElement>('.compare-continent-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.compare-continent-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    compareSelectedContinent = Number(btn.dataset.continent ?? 0);
+    compareZoom = COMPARE_MIN_ZOOM;
+    comparePanX = 0;
+    comparePanY = 0;
+    compareSelectedNode = null;
+    preloadMapImage(compareSelectedContinent);
+    syncCompareViewState();
+    renderCompareCanvas();
+    renderCompareStats();
+    renderCompareNodeDetail();
+  });
+});
+
+// Layer toggles
+[$compareShowOriginal, $compareShowUpdated, $compareShowCommon,
+ $compareShowCommonLinks, $compareShowOriginalLinks, $compareShowUpdatedLinks,
+ $compareShowNames].forEach(el => {
+  el?.addEventListener('change', () => renderCompareCanvas());
+});
+
+// Path toggles (lazy-load on first enable)
+function onPathToggle(source: 'original' | 'updated'): void {
+  const needsOrig = ($compareShowOriginalPaths?.checked || $compareShowCommonPaths?.checked) && !compareOriginalPaths;
+  const needsUpd = ($compareShowUpdatedPaths?.checked || $compareShowCommonPaths?.checked) && !compareUpdatedPaths;
+  if (needsOrig) { void loadComparePaths('original'); return; }
+  if (needsUpd) { void loadComparePaths('updated'); return; }
+  renderCompareCanvas();
+}
+$compareShowOriginalPaths?.addEventListener('change', () => onPathToggle('original'));
+$compareShowUpdatedPaths?.addEventListener('change', () => onPathToggle('updated'));
+$compareShowCommonPaths?.addEventListener('change', () => {
+  // Common paths need both datasets loaded
+  const needsOrig = !compareOriginalPaths;
+  const needsUpd = !compareUpdatedPaths;
+  if (needsOrig) { void loadComparePaths('original').then(() => { if (!compareUpdatedPaths) void loadComparePaths('updated'); }); return; }
+  if (needsUpd) { void loadComparePaths('updated'); return; }
+  renderCompareCanvas();
+});
+
+// Zoom buttons
+$compareZoomOutBtn?.addEventListener('click', () => zoomCompare(compareZoom / COMPARE_ZOOM_STEP));
+$compareZoomInBtn?.addEventListener('click', () => zoomCompare(compareZoom * COMPARE_ZOOM_STEP));
+$compareZoomResetBtn?.addEventListener('click', () => {
+  compareZoom = COMPARE_MIN_ZOOM;
+  comparePanX = 0;
+  comparePanY = 0;
+  syncCompareViewState();
+  renderCompareCanvas();
+});
+
+// Scroll to zoom
+$compareCanvas?.addEventListener('wheel', (e: WheelEvent) => {
+  e.preventDefault();
+  const rect = $compareCanvas!.getBoundingClientRect();
+  const factor = e.deltaY < 0 ? COMPARE_ZOOM_STEP : 1 / COMPARE_ZOOM_STEP;
+  zoomCompare(compareZoom * factor, e.clientX - rect.left, e.clientY - rect.top);
+}, { passive: false });
+
+// Double-click to zoom
+$compareCanvas?.addEventListener('dblclick', (e: MouseEvent) => {
+  const rect = $compareCanvas!.getBoundingClientRect();
+  zoomCompare(compareZoom * COMPARE_ZOOM_STEP, e.clientX - rect.left, e.clientY - rect.top);
+});
+
+// Drag to pan
+$compareCanvas?.addEventListener('mousedown', (e: MouseEvent) => {
+  if (e.button !== 0 || !$compareCanvas || !isComparePannable()) return;
+  compareDragState = { startX: e.clientX, startY: e.clientY, startPanX: comparePanX, startPanY: comparePanY };
+  compareSuppressClick = false;
+  $compareTooltip?.classList.add('hidden');
+  $compareCanvas.style.cursor = 'grabbing';
+});
+
+window.addEventListener('mousemove', (e: MouseEvent) => {
+  if (!compareDragState) {
+    // Tooltip on hover
+    if ($compareCanvas && $compareTooltip) {
+      const rect = $compareCanvas.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      if (cx >= 0 && cy >= 0 && cx <= rect.width && cy <= rect.height) {
+        const hit = findCompareNodeAtPoint(cx, cy);
+        if (hit) {
+          const node = hit.original || hit.updated!;
+          let label = hit.matchType === 'common' ? 'Common' : hit.matchType === 'original-only' ? 'Original only' : 'Updated only';
+          $compareTooltip.innerHTML = `<div class="map-tooltip-name">${escapeHtml(node.name)}</div><div class="map-tooltip-bot">${label}</div>`;
+          $compareTooltip.style.left = `${cx + 16}px`;
+          $compareTooltip.style.top = `${cy + 16}px`;
+          $compareTooltip.classList.remove('hidden');
+          $compareCanvas.style.cursor = 'pointer';
+        } else {
+          $compareTooltip.classList.add('hidden');
+          $compareCanvas.style.cursor = isComparePannable() ? 'grab' : 'default';
+        }
+      } else {
+        $compareTooltip.classList.add('hidden');
+      }
+    }
+    return;
+  }
+
+  const dx = e.clientX - compareDragState.startX;
+  const dy = e.clientY - compareDragState.startY;
+  if (Math.abs(dx) > 3 || Math.abs(dy) > 3) compareSuppressClick = true;
+
+  if (!$compareCanvas) return;
+  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  if (!bounds) return;
+  const W = $compareCanvas.width || $compareCanvas.clientWidth;
+  const H = $compareCanvas.height || $compareCanvas.clientHeight;
+  const frame = getMapViewport(W, H, bounds, compareSelectedContinent);
+  const pan = getCompareClampedPan(frame, W, H, compareZoom, compareDragState.startPanX + dx, compareDragState.startPanY + dy);
+  comparePanX = pan.x;
+  comparePanY = pan.y;
+  if ($compareTooltip) $compareTooltip.classList.add('hidden');
+  $compareCanvas.style.cursor = 'grabbing';
+  renderCompareCanvas();
+});
+
+window.addEventListener('mouseup', () => {
+  if (!compareDragState) return;
+  compareDragState = null;
+  if ($compareCanvas) $compareCanvas.style.cursor = isComparePannable() ? 'grab' : 'default';
+});
+
+$compareCanvas?.addEventListener('mouseleave', () => {
+  $compareTooltip?.classList.add('hidden');
+  if ($compareCanvas && !compareDragState) $compareCanvas.style.cursor = 'default';
+});
+
+// Click to select node
+$compareCanvas?.addEventListener('click', (e: MouseEvent) => {
+  if (compareSuppressClick) return;
+  const rect = $compareCanvas!.getBoundingClientRect();
+  const hit = findCompareNodeAtPoint(e.clientX - rect.left, e.clientY - rect.top);
+  compareSelectedNode = hit;
+  renderCompareCanvas();
+  renderCompareNodeDetail();
+});
+
+// Tab activation
+document.querySelector<HTMLButtonElement>('[data-tab="compare"]')?.addEventListener('click', () => {
+  Object.keys(CONTINENT_BOUNDS).forEach((id) => preloadMapImage(Number(id)));
+  requestAnimationFrame(() => renderCompareCanvas());
+});
+
+// Resize observer
+const _compareResizeObserver = new ResizeObserver(() => {
+  if (document.getElementById('tab-compare')?.classList.contains('active')) renderCompareCanvas();
+});
+const _compareWrapper = document.querySelector('.compare-canvas-wrapper');
+if (_compareWrapper) _compareResizeObserver.observe(_compareWrapper);
+
+// Initial state
+syncCompareViewState();
+renderCompareCanvas();
 

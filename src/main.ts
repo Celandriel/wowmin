@@ -4,8 +4,9 @@ import packageJson from '../package.json';
 import { SoapClient } from './soap-client';
 import { ConfigStore } from './config-store';
 import { getDbService, DatabaseService } from './database/db-service';
-import { SoapConfig, SoapResult, ConnectionProfile, DbConfig, DbConnectionState, QueryResult, FieldInfo, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, CharacterInventoryItemRow, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow } from './types/electron';
+import { SoapConfig, SoapResult, ConnectionProfile, DbConfig, DbConnectionState, QueryResult, FieldInfo, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, CharacterInventoryItemRow, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, TravelNodesRequest, TravelNodeLinksRequest, CompareDatasetInfo, CompareTravelNodeDataset, CompareTravelPathSet } from './types/electron';
 import { inspectRemoteLogs, readRemoteLogTail } from './log-monitor-service';
+import { discoverDatasets, parseDatasetDirectory, parsePathsFromDirectory } from './sql-travel-parser';
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -1316,6 +1317,57 @@ ipcMain.handle('map:getBotWaypoint', async (_event, request: MapBotWaypointReque
   } catch {
     return null;
   }
+});
+
+ipcMain.handle('map:getTravelNodes', async (_event, request: TravelNodesRequest): Promise<TravelNode[]> => {
+  try {
+    const databaseName = request.playerbotsDatabase?.trim() || mapPlayerbotsDatabaseName;
+    const table = `${escapeIdentifier(databaseName)}.\`playerbots_travelnode\``;
+    const result = await mapDbService.query<TravelNode>(
+      `SELECT id, name, map_id, x, y, z, linked FROM ${table} WHERE map_id = ?`,
+      [request.mapId],
+    );
+    return result.rows || [];
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('map:getTravelNodeLinks', async (_event, request: TravelNodeLinksRequest): Promise<TravelNodeLink[]> => {
+  try {
+    const databaseName = request.playerbotsDatabase?.trim() || mapPlayerbotsDatabaseName;
+    const nodeTable = `${escapeIdentifier(databaseName)}.\`playerbots_travelnode\``;
+    const linkTable = `${escapeIdentifier(databaseName)}.\`playerbots_travelnode_link\``;
+    // Only return links where both nodes are on the requested map
+    const result = await mapDbService.query<TravelNodeLink>(
+      `SELECT l.node_id, l.to_node_id, l.type, l.distance, l.swim_distance
+         FROM ${linkTable} l
+         JOIN ${nodeTable} n1 ON n1.id = l.node_id AND n1.map_id = ?
+         JOIN ${nodeTable} n2 ON n2.id = l.to_node_id AND n2.map_id = ?`,
+      [request.mapId, request.mapId],
+    );
+    return result.rows || [];
+  } catch {
+    return [];
+  }
+});
+
+// ── Travel Node Compare IPC Handlers ──────────────────────────
+
+function getSqlExportBaseDir(): string {
+  return path.join(__dirname, '..', 'sql export');
+}
+
+ipcMain.handle('compare:getAvailableDatasets', (): CompareDatasetInfo[] => {
+  return discoverDatasets(getSqlExportBaseDir());
+});
+
+ipcMain.handle('compare:parseTravelNodes', (_event, datasetPath: string): CompareTravelNodeDataset => {
+  return parseDatasetDirectory(datasetPath);
+});
+
+ipcMain.handle('compare:parseTravelPaths', (_event, datasetPath: string): CompareTravelPathSet => {
+  return parsePathsFromDirectory(datasetPath);
 });
 
 // ── App lifecycle ─────────────────────────────────────────────

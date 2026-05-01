@@ -42,6 +42,9 @@
       <button type="button" role="tab" class="tab" id="tab-btn-map" data-tab="map" aria-selected="false" aria-controls="tab-map" tabindex="-1" title="Live Map (Alt+6)">
         <span class="tab-icon">🗺</span> <span class="tab-label">Live Map</span>
       </button>
+      <button type="button" role="tab" class="tab" id="tab-btn-compare" data-tab="compare" aria-selected="false" aria-controls="tab-compare" tabindex="-1" title="Travel Node Compare">
+        <span class="tab-icon">↔</span> <span class="tab-label">Compare</span>
+      </button>
       <button type="button" role="tab" class="tab" id="tab-btn-economy" data-tab="economy" aria-selected="false" aria-controls="tab-economy" tabindex="-1" title="Economy (Alt+7)">
         <span class="tab-icon">💰</span> <span class="tab-label">Economy</span>
       </button>
@@ -78,7 +81,7 @@
           <button id="btn-disconnect" class="btn btn-disconnect" disabled>Disconnect</button>
         </div>
       </div>
-      
+
       <div id="update-banner" class="update-banner" data-status="checking">
         <div class="update-banner-copy">
           <span class="update-banner-label">App</span>
@@ -1109,6 +1112,13 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
             <label class="filter-label">Playerbots DB
               <input type="text" id="map-playerbots-db-name" value="acore_playerbots" />
             </label>
+            <hr style="border-color:rgba(255,255,255,0.08);margin:4px 0" />
+            <label class="auto-refresh-toggle">
+              <input type="checkbox" id="map-show-travel-nodes" /> Show travel nodes
+            </label>
+            <label class="auto-refresh-toggle">
+              <input type="checkbox" id="map-show-travel-links" /> Show travel links
+            </label>
           </div>
         </div>
 
@@ -1279,6 +1289,116 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           </section>
         </div>
       </main>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════ -->
+  <!-- TAB: Travel Node Compare                               -->
+  <!-- ═══════════════════════════════════════════════════════ -->
+  <div id="tab-compare" role="tabpanel" class="tab-content" aria-labelledby="tab-btn-compare" aria-hidden="true">
+    <div class="compare-layout">
+
+      <!-- Sidebar: Controls + Stats -->
+      <aside class="compare-sidebar">
+        <div class="compare-sidebar-scroll">
+          <div class="card">
+            <div class="card-header"><h3>Datasets</h3></div>
+            <div class="card-body">
+              <button id="compare-load-btn" class="btn btn-accent" style="width:100%">Load Datasets</button>
+              <div id="compare-load-status" class="action-result" style="margin-top:6px"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:10px">
+            <div class="card-header"><h3>Layers</h3></div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:6px">
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-original" checked />
+                <span class="compare-legend-dot compare-dot-original"></span> Original only
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-updated" checked />
+                <span class="compare-legend-dot compare-dot-updated"></span> Updated only
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-common" checked />
+                <span class="compare-legend-dot compare-dot-common"></span> Common
+              </label>
+              <hr style="border-color:rgba(255,255,255,0.08);margin:4px 0" />
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-common-links" />
+                <span class="compare-legend-dot compare-dot-common"></span> Common links
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-original-links" />
+                <span class="compare-legend-dot compare-dot-original"></span> Original links
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-updated-links" />
+                <span class="compare-legend-dot compare-dot-updated"></span> Updated links
+              </label>
+              <hr style="border-color:rgba(255,255,255,0.08);margin:4px 0" />
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-common-paths" />
+                <span class="compare-legend-dot compare-dot-common"></span> Common paths
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-original-paths" />
+                <span class="compare-legend-dot compare-dot-original"></span> Original paths
+              </label>
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-updated-paths" />
+                <span class="compare-legend-dot compare-dot-updated"></span> Updated paths
+              </label>
+              <hr style="border-color:rgba(255,255,255,0.08);margin:4px 0" />
+              <label class="auto-refresh-toggle">
+                <input type="checkbox" id="compare-show-names" /> Show node names
+              </label>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:10px">
+            <div class="card-header"><h3>Statistics</h3></div>
+            <div class="card-body">
+              <div id="compare-stats" class="compare-stats">
+                <p class="placeholder">Load datasets to see statistics</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:10px">
+            <div class="card-header"><h3>Selected Node</h3></div>
+            <div class="card-body">
+              <div id="compare-node-detail" class="compare-node-detail">
+                <p class="placeholder">Click a node on the map</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main: continent selector + canvas -->
+      <div class="compare-main">
+        <div class="compare-continent-bar">
+          <button class="compare-continent-btn active" data-continent="0">Eastern Kingdoms</button>
+          <button class="compare-continent-btn" data-continent="1">Kalimdor</button>
+          <button class="compare-continent-btn" data-continent="530">Outland</button>
+          <button class="compare-continent-btn" data-continent="571">Northrend</button>
+        </div>
+        <div class="compare-canvas-wrapper">
+          <div class="compare-zoom-controls">
+            <button id="compare-zoom-out-btn" class="btn btn-tiny" title="Zoom out">&#8722;</button>
+            <button id="compare-zoom-reset-btn" class="btn btn-tiny compare-zoom-level" title="Reset zoom">100%</button>
+            <button id="compare-zoom-in-btn" class="btn btn-tiny" title="Zoom in">+</button>
+          </div>
+          <canvas id="compare-canvas"></canvas>
+          <div id="compare-tooltip" class="map-tooltip hidden"></div>
+        </div>
+        <div class="compare-statusbar">
+          <span id="compare-status-text">Load datasets to begin comparison</span>
+        </div>
+      </div>
+
     </div>
   </div>
 

@@ -181,6 +181,34 @@ export interface EconomyMarketSummaryRow {
   maximumUnitBuyout: number;
 }
 
+export interface TravelNode {
+  id: number;
+  name: string;
+  map_id: number;
+  x: number;
+  y: number;
+  z: number;
+  linked: number | null;
+}
+
+export interface TravelNodeLink {
+  node_id: number;
+  to_node_id: number;
+  type: number;       // 1=walk, 2=portal, 3=transport, 4=flightPath, 5=teleportSpell
+  distance: number;
+  swim_distance: number;
+}
+
+export interface TravelNodesRequest {
+  mapId: number;
+  playerbotsDatabase?: string;
+}
+
+export interface TravelNodeLinksRequest {
+  mapId: number;
+  playerbotsDatabase?: string;
+}
+
 // ── SOAP Types ────────────────────────────────────────────────────────────
 
 export interface SoapConfig {
@@ -293,6 +321,51 @@ export interface EntityMediaPreviewResult {
   message: string;
 }
 
+// ── Travel Node Compare Types ─────────────────────────────────────────────
+
+export interface CompareDatasetInfo {
+  name: string;
+  path: string;
+  hasNodes: boolean;
+  hasLinks: boolean;
+  hasPaths: boolean;
+}
+
+export interface CompareTravelNode {
+  id: number;
+  name: string;
+  map_id: number;
+  x: number;
+  y: number;
+  z: number;
+  linked: number;
+}
+
+export interface CompareTravelNodeLink {
+  node_id: number;
+  to_node_id: number;
+  type: number;
+  object: number;
+  distance: number;
+  swim_distance: number;
+  extra_cost: number;
+  calculated: number;
+  max_creature_0: number;
+  max_creature_1: number;
+  max_creature_2: number;
+}
+
+export interface CompareTravelNodeDataset {
+  name: string;
+  nodes: CompareTravelNode[];
+  links: CompareTravelNodeLink[];
+}
+
+/** Path waypoints grouped by link key "nodeId-toNodeId". Each array is sorted by waypoint nr. */
+export interface CompareTravelPathSet {
+  [linkKey: string]: { map_id: number; x: number; y: number; z: number }[];
+}
+
 // ── Profile Types ──────────────────────────────────────────────────────────
 
 export interface ConnectionProfile {
@@ -341,6 +414,13 @@ export type IpcChannels = {
   'map:disconnect': () => void;
   'map:getPlayerPositions': () => MapPlayerPosition[];
   'map:getBotWaypoint': (request: MapBotWaypointRequest) => MapBotWaypoint | null;
+  'map:getTravelNodes': (request: TravelNodesRequest) => TravelNode[];
+  'map:getTravelNodeLinks': (request: TravelNodeLinksRequest) => TravelNodeLink[];
+
+  // Travel Node Compare operations
+  'compare:getAvailableDatasets': () => CompareDatasetInfo[];
+  'compare:parseTravelNodes': (datasetPath: string) => CompareTravelNodeDataset;
+  'compare:parseTravelPaths': (datasetPath: string) => CompareTravelPathSet;
 
   'economy:connect': (config: DbConfig) => DbConnectionState;
   'economy:disconnect': () => void;

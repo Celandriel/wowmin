@@ -3663,6 +3663,141 @@ tbody tr:hover { background: var(--tint-accent-05); }
   font-size: 12px;
 }
 
+/* ── Travel Node Compare Tab ───────────────────────────────── */
+#tab-compare.tab-content.active {
+  overflow: hidden;
+}
+.compare-layout {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 12px;
+  padding: 12px;
+  overflow: hidden;
+}
+.compare-sidebar {
+  width: 240px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+}
+.compare-sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.compare-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+.compare-continent-bar {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.compare-continent-btn {
+  padding: 5px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.compare-continent-btn:hover  { background: var(--bg-input); color: var(--text); }
+.compare-continent-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.compare-canvas-wrapper {
+  flex: 1;
+  position: relative;
+  background: var(--bg-output);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  min-height: 0;
+}
+#compare-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.compare-zoom-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 6px;
+  z-index: 12;
+}
+.compare-zoom-controls .btn { min-width: 36px; }
+.compare-zoom-level {
+  min-width: 68px !important;
+  font-family: var(--font-mono);
+}
+.compare-statusbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 2px 0;
+}
+.compare-legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  vertical-align: middle;
+  margin-right: 2px;
+}
+.compare-dot-original { background: rgba(255, 100, 80, 0.9); }
+.compare-dot-updated  { background: rgba(80, 220, 255, 0.9); }
+.compare-dot-common   { background: rgba(255, 220, 50, 0.9); }
+.compare-stats {
+  font-size: 12px;
+  line-height: 1.8;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.compare-stats .stat-row {
+  display: flex;
+  justify-content: space-between;
+}
+.compare-stats .stat-label { color: var(--text-muted); }
+.compare-stats .stat-value { color: var(--text); font-weight: 600; font-family: var(--font-mono); }
+.compare-stats .stat-divider {
+  border: none;
+  border-top: 1px solid rgba(255,255,255,0.06);
+  margin: 4px 0;
+}
+.compare-node-detail {
+  font-size: 11px;
+  line-height: 1.7;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.compare-node-detail .detail-name {
+  font-weight: bold;
+  font-size: 13px;
+  color: var(--accent-hover);
+  margin-bottom: 4px;
+}
+.compare-node-detail .detail-section {
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255,255,255,0.06);
+}
+.compare-node-detail .detail-label { color: var(--text-muted); }
+.compare-node-detail .detail-coord { font-family: var(--font-mono); font-size: 10px; }
+
 @media (max-width: 1280px) {
   .entity-workspace {
     grid-template-columns: minmax(0, 1fr);

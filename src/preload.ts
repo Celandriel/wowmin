@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { SoapConfig, SoapResult, DbConfig, DbConnectionState, QueryResult, FieldInfo, ConnectionProfile, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow } from './types/electron';
+import { SoapConfig, SoapResult, DbConfig, DbConnectionState, QueryResult, FieldInfo, ConnectionProfile, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, TravelNodesRequest, TravelNodeLinksRequest, CompareDatasetInfo, CompareTravelNodeDataset, CompareTravelPathSet } from './types/electron';
 
 // Type-safe IPC wrapper for renderer process
 const electronAPI = {
@@ -80,6 +80,20 @@ const electronAPI = {
       ipcRenderer.invoke('map:getPlayerPositions'),
     getBotWaypoint: (request: MapBotWaypointRequest): Promise<MapBotWaypoint | null> =>
       ipcRenderer.invoke('map:getBotWaypoint', request),
+    getTravelNodes: (request: TravelNodesRequest): Promise<TravelNode[]> =>
+      ipcRenderer.invoke('map:getTravelNodes', request),
+    getTravelNodeLinks: (request: TravelNodeLinksRequest): Promise<TravelNodeLink[]> =>
+      ipcRenderer.invoke('map:getTravelNodeLinks', request),
+  },
+
+  // Travel Node Compare operations
+  compare: {
+    getAvailableDatasets: (): Promise<CompareDatasetInfo[]> =>
+      ipcRenderer.invoke('compare:getAvailableDatasets'),
+    parseTravelNodes: (datasetPath: string): Promise<CompareTravelNodeDataset> =>
+      ipcRenderer.invoke('compare:parseTravelNodes', datasetPath),
+    parseTravelPaths: (datasetPath: string): Promise<CompareTravelPathSet> =>
+      ipcRenderer.invoke('compare:parseTravelPaths', datasetPath),
   },
 
   economy: {
