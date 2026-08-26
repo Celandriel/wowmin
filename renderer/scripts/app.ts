@@ -1,8 +1,9 @@
 /// <reference path="./types/window.d.ts" />
-import { ts, escapeHtml, showResult, debounce, getMapName, getZoneName, CLASS_COLORS, RACE_ICONS, RACE_NAMES, CLASS_NAMES } from './utils/helpers';
-import { CONTINENT_BOUNDS, worldToCanvas } from './utils/map-coords';
+import { ts, escapeHtml, showResult, debounce, getMapName, getZoneName, MAP_NAMES, CLASS_COLORS, RACE_ICONS, RACE_NAMES, CLASS_NAMES } from './utils/helpers';
+import { CONTINENT_BOUNDS, worldToCanvas, MapBounds } from './utils/map-coords';
+import { INSTANCE_BOUNDS } from './utils/instance-bounds.generated';
 import { AppState, createInitialState, PlayerInfo } from './types/state';
-import type { ConnectionProfile, DbConfig, SoapConfig, UpdateCheckResult, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, QueryResult, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, CompareTravelNode, CompareTravelNodeLink, CompareTravelNodeDataset, CompareTravelPathSet } from '../../src/types/electron';
+import type { ConnectionProfile, DbConfig, SoapConfig, UpdateCheckResult, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, QueryResult, MapBotWaypoint, CharacterInventoryResult, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, CompareTravelNode, CompareTravelNodeLink, CompareTravelNodeDataset, CompareTravelPathSet, CompareDatasetInfo } from '../../src/types/electron';
 import { bindInventoryTableTooltips, formatInventoryLocation, ITEM_QUALITY_COLOR } from './inventory/wow-item-tooltip';
 
 // ── Application State ────────────────────────────────────────────────────
@@ -5408,6 +5409,90 @@ async function refreshSelectedBotWaypoint(): Promise<void> {
   renderMapSelectedPanel();
 }
 
+// ── Auto-fit bounds for maps without a DBC projection (instances, dungeons,
+//    raids, battlegrounds, arenas …). These have no minimap image and no
+//    coordinate bounds, so we synthesise a MapBounds from the node bounding
+//    box and let the existing linear projection scale the graph to the canvas.
+let mapAutoFitBounds: MapBounds | null = null;
+let compareAutoFitBounds: MapBounds | null = null;
+
+function isContinentMap(mapId: number): boolean {
+  return CONTINENT_BOUNDS[mapId] !== undefined;
+}
+
+// A map has fixed (image-backed) bounds if it's a continent OR an extracted
+// instance minimap. Only maps with neither fall back to auto-fit.
+function hasFixedBounds(mapId: number): boolean {
+  return CONTINENT_BOUNDS[mapId] !== undefined || INSTANCE_BOUNDS[mapId] !== undefined;
+}
+
+// Friendly names come from MAP_NAMES; the generated bounds carry the raw client
+// directory as label, so override it once at startup for any UI that reads it.
+for (const key of Object.keys(INSTANCE_BOUNDS)) {
+  const id = Number(key);
+  INSTANCE_BOUNDS[id].label = getMapName(id);
+}
+
+function computeAutoFitBounds(label: string, coords: ReadonlyArray<{ x: number; y: number }>): MapBounds | null {
+  if (coords.length === 0) return null;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const c of coords) {
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  // 8% padding (min 5 world units) so dots are not flush against the edge.
+  const padX = Math.max(5, (maxX - minX) * 0.08);
+  const padY = Math.max(5, (maxY - minY) * 0.08);
+  return {
+    label,
+    locLeft:   maxY + padY,   // West  / canvas left  ← larger position_y
+    locRight:  minY - padY,   // East  / canvas right ← smaller position_y
+    locTop:    maxX + padX,   // North / canvas top   ← larger position_x
+    locBottom: minX - padX,   // South / canvas bottom
+    bgColor: '#11151d',
+  };
+}
+
+function getActiveMapBounds(): MapBounds | undefined {
+  const id = state.mapSelectedContinent;
+  return CONTINENT_BOUNDS[id] ?? INSTANCE_BOUNDS[id] ?? mapAutoFitBounds ?? undefined;
+}
+
+function getActiveCompareBounds(): MapBounds | undefined {
+  const id = compareSelectedContinent;
+  return CONTINENT_BOUNDS[id] ?? INSTANCE_BOUNDS[id] ?? compareAutoFitBounds ?? undefined;
+}
+
+function recomputeCompareAutoFitBounds(): void {
+  if (hasFixedBounds(compareSelectedContinent)) { compareAutoFitBounds = null; return; }
+  const matches = compareMatchedByContinent.get(compareSelectedContinent) || [];
+  const coords: { x: number; y: number }[] = [];
+  for (const m of matches) {
+    if (m.original) coords.push({ x: m.original.x, y: m.original.y });
+    if (m.updated)  coords.push({ x: m.updated.x, y: m.updated.y });
+  }
+  compareAutoFitBounds = computeAutoFitBounds(getMapName(compareSelectedContinent), coords);
+}
+
+// Populate a <select> with every map that has a friendly name, excluding the
+// four continents (which already have dedicated buttons), sorted by name.
+function populateExtraMapSelect(sel: HTMLSelectElement): void {
+  const entries = Object.keys(MAP_NAMES)
+    .map(Number)
+    .filter((id) => !isContinentMap(id))
+    .map((id) => ({ id, name: getMapName(id) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  sel.innerHTML = '<option value="">More maps…</option>';
+  for (const e of entries) {
+    const opt = document.createElement('option');
+    opt.value = String(e.id);
+    opt.textContent = e.name;
+    sel.appendChild(opt);
+  }
+}
+
 // ── Travel node data loading ──────────────────────────────────────────────
 async function loadTravelData(): Promise<void> {
   const showNodes = $mapShowTravelNodes?.checked;
@@ -5416,6 +5501,7 @@ async function loadTravelData(): Promise<void> {
     mapTravelNodes = [];
     mapTravelNodeLinks = [];
     mapTravelNodeById = new Map();
+    if (!hasFixedBounds(state.mapSelectedContinent)) mapAutoFitBounds = null;
     renderMapCanvas();
     return;
   }
@@ -5434,10 +5520,14 @@ async function loadTravelData(): Promise<void> {
     mapTravelNodes = nodes;
     mapTravelNodeLinks = links;
     mapTravelNodeById = new Map(nodes.map((n) => [n.id, n]));
+    if (!hasFixedBounds(state.mapSelectedContinent)) {
+      mapAutoFitBounds = computeAutoFitBounds(getMapName(state.mapSelectedContinent), nodes);
+    }
   } catch {
     mapTravelNodes = [];
     mapTravelNodeLinks = [];
     mapTravelNodeById = new Map();
+    if (!hasFixedBounds(state.mapSelectedContinent)) mapAutoFitBounds = null;
   }
   mapTravelNodesLoading = false;
   renderMapCanvas();
@@ -5448,6 +5538,7 @@ function clearTravelData(): void {
   mapTravelNodeLinks = [];
   mapTravelNodeById = new Map();
   mapTravelNodesLoading = false;
+  mapAutoFitBounds = null;
 }
 
 // ── Image preloading ───────────────────────────────────────────────────────
@@ -5546,7 +5637,7 @@ function getClampedMapPan(viewport: MapViewport, canvasWidth: number, canvasHeig
 
 function isMapPannable(): boolean {
   if (!$mapCanvas) return false;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return false;
   const W = $mapCanvas.width || $mapCanvas.clientWidth;
   const H = $mapCanvas.height || $mapCanvas.clientHeight;
@@ -5583,7 +5674,7 @@ function getMapRenderLayout(
 function syncMapViewState(canvasWidth?: number, canvasHeight?: number): void {
   state.mapZoom = clamp(state.mapZoom, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
   if (canvasWidth && canvasHeight) {
-    const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+    const bounds = getActiveMapBounds();
     if (bounds) {
       const frame = getMapViewport(canvasWidth, canvasHeight, bounds, state.mapSelectedContinent);
       const pan = getClampedMapPan(frame, canvasWidth, canvasHeight);
@@ -5613,7 +5704,7 @@ function resetMapZoom(render = true): void {
 
 function zoomMap(nextZoom: number, anchorX?: number, anchorY?: number): void {
   if (!$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
 
   const targetZoom = clamp(nextZoom, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
@@ -5652,7 +5743,7 @@ function zoomMap(nextZoom: number, anchorX?: number, anchorY?: number): void {
 
 function panMap(nextPanX: number, nextPanY: number): void {
   if (!$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
   const W = $mapCanvas.width || $mapCanvas.clientWidth;
   const H = $mapCanvas.height || $mapCanvas.clientHeight;
@@ -5774,8 +5865,27 @@ function renderMapCanvas(): void {
   const ctx = $mapCanvas.getContext('2d');
   if (!ctx) return;
 
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
-  if (!bounds) return;
+  const bounds = getActiveMapBounds();
+  if (!bounds) {
+    // Instance/dungeon map with no DBC bounds: bounds are derived from the
+    // node set, which is not available yet (loading, disconnected, or empty).
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#08111d';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    const name = getMapName(state.mapSelectedContinent);
+    if (mapTravelNodesLoading) {
+      ctx.fillText(`Loading ${name}…`, W / 2, H / 2);
+    } else if (!state.mapDbConnected) {
+      ctx.fillText(`Connect to the database to view ${name} travel nodes`, W / 2, H / 2);
+    } else {
+      ctx.fillText(`No travel nodes found on ${name}`, W / 2, H / 2);
+    }
+    ctx.textAlign = 'left';
+    return;
+  }
   syncMapViewState(W, H);
   const layout = getMapRenderLayout(W, H, bounds, state.mapSelectedContinent);
   const viewport = layout.frame;
@@ -6021,7 +6131,7 @@ function renderMapSelectedPanel(): void {
   const raceName   = RACE_NAMES[player.race]   || `Race ${player.race}`;
   const clsName    = CLASS_NAMES[player.class]  || `Class ${player.class}`;
   const classColor = CLASS_COLORS[player.class] || 'var(--text)';
-  const mapLabel   = CONTINENT_BOUNDS[player.map]?.label || `Map ${player.map}`;
+  const mapLabel   = CONTINENT_BOUNDS[player.map]?.label || getMapName(player.map);
 
   if (nameEl)    { nameEl.textContent = player.name; nameEl.style.color = classColor; }
   if (badgeEl)   { badgeEl.innerHTML  = isBot ? '<span class="bot-badge">BOT</span>' : ''; }
@@ -6051,7 +6161,7 @@ $mapCanvas?.addEventListener('click', (e) => {
     return;
   }
   if (!$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
 
   const rect = $mapCanvas.getBoundingClientRect();
@@ -6133,7 +6243,7 @@ $('map-deselect-btn')?.addEventListener('click', () => {
 // ── Tooltip on hover ───────────────────────────────────────────────────────
 $mapCanvas?.addEventListener('mousemove', (e) => {
   if (!$mapTooltip || !$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
 
   const rect = $mapCanvas.getBoundingClientRect();
@@ -6193,7 +6303,7 @@ $mapCanvas?.addEventListener('mouseleave', () => {
 
 $mapCanvas?.addEventListener('mousedown', (e) => {
   if (e.button !== 0 || !$mapCanvas || !isMapPannable()) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
 
   const rect = $mapCanvas.getBoundingClientRect();
@@ -6232,7 +6342,7 @@ window.addEventListener('mouseup', () => {
 
 $mapCanvas?.addEventListener('wheel', (e) => {
   if (!$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
   const rect = $mapCanvas.getBoundingClientRect();
   const mx = e.clientX - rect.left;
@@ -6247,7 +6357,7 @@ $mapCanvas?.addEventListener('wheel', (e) => {
 
 $mapCanvas?.addEventListener('dblclick', (e) => {
   if (!$mapCanvas) return;
-  const bounds = CONTINENT_BOUNDS[state.mapSelectedContinent];
+  const bounds = getActiveMapBounds();
   if (!bounds) return;
 
   const rect = $mapCanvas.getBoundingClientRect();
@@ -6261,25 +6371,50 @@ $mapCanvas?.addEventListener('dblclick', (e) => {
 });
 
 // ── Continent selector ─────────────────────────────────────────────────────
+const $mapExtraSelect = $<HTMLSelectElement>('map-extra-select');
+
+function selectMapView(mapId: number, opts: { forceNodes?: boolean } = {}): void {
+  state.mapSelectedContinent = mapId;
+  mapAutoFitBounds = null;
+  preloadMapImage(mapId);
+  resetMapZoom(false);
+  mapSelectedPlayerName = null;
+  clearSelectedBotWaypoint();
+  clearTravelData();
+  // Instance/dungeon maps have no background image — nodes are the only
+  // content, so make sure the node layer is on or the canvas looks empty.
+  if (opts.forceNodes && $mapShowTravelNodes && !$mapShowTravelNodes.checked) {
+    $mapShowTravelNodes.checked = true;
+  }
+  if ($mapPlayerCount) $mapPlayerCount.textContent = `${getMapFilteredPlayers().length} on this map`;
+  renderMapCanvas();
+  renderMapPlayerList();
+  renderMapSelectedPanel();
+  if ($mapShowTravelNodes?.checked || $mapShowTravelLinks?.checked) {
+    void loadTravelData();
+  }
+}
+
 $$<HTMLButtonElement>('.map-continent-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     $$<HTMLButtonElement>('.map-continent-btn').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    state.mapSelectedContinent = Number(btn.dataset.continent ?? '0');
-    preloadMapImage(state.mapSelectedContinent);
-    resetMapZoom(false);
-    mapSelectedPlayerName = null;
-    clearSelectedBotWaypoint();
-    clearTravelData();
-    if ($mapPlayerCount) $mapPlayerCount.textContent = `${getMapFilteredPlayers().length} on this map`;
-    renderMapCanvas();
-    renderMapPlayerList();
-    renderMapSelectedPanel();
-    if ($mapShowTravelNodes?.checked || $mapShowTravelLinks?.checked) {
-      void loadTravelData();
-    }
+    if ($mapExtraSelect) $mapExtraSelect.value = '';
+    selectMapView(Number(btn.dataset.continent ?? '0'));
   });
 });
+
+// Dropdown for every other in-game map that carries travel nodes.
+if ($mapExtraSelect) {
+  populateExtraMapSelect($mapExtraSelect);
+  $mapExtraSelect.addEventListener('change', () => {
+    if (!$mapExtraSelect.value) return;
+    const id = Number($mapExtraSelect.value);
+    if (Number.isNaN(id)) return;
+    $$<HTMLButtonElement>('.map-continent-btn').forEach((b) => b.classList.remove('active'));
+    selectMapView(id, { forceNodes: true });
+  });
+}
 
 // ── Control handlers ───────────────────────────────────────────────────────
 $mapDbConnectBtn?.addEventListener('click', connectMapDb);
@@ -6368,12 +6503,21 @@ interface ComparePathClassified {
   matchType: 'original-only' | 'updated-only' | 'common';
 }
 
+/** Whatever the user last clicked on the compare canvas: a node, a link, or a path. */
+type CompareSelection =
+  | { kind: 'node'; node: CompareNodeMatch }
+  | { kind: 'link'; link: CompareLinkClassified }
+  | { kind: 'path'; path: ComparePathClassified };
+
 // ── Compare State ─────────────────────────────────────────────────────────
 
 let compareOriginalDataset: CompareTravelNodeDataset | null = null;
 let compareUpdatedDataset: CompareTravelNodeDataset | null = null;
 let compareSingleMode: 'both' | 'original-only' | 'updated-only' = 'both';
 let compareDataSource: 'files' | 'mysql' | null = null;
+// User-selected folders (one per side) for file-based comparison.
+let compareOriginalFolder: CompareDatasetInfo | null = null;
+let compareUpdatedFolder: CompareDatasetInfo | null = null;
 let compareLoading = false;
 let compareMatchedNodes: CompareNodeMatch[] = [];
 let compareMatchedByContinent = new Map<number, CompareNodeMatch[]>();
@@ -6388,7 +6532,13 @@ let comparePanX = 0;
 let comparePanY = 0;
 let compareDragState: { startX: number; startY: number; startPanX: number; startPanY: number } | null = null;
 let compareSuppressClick = false;
-let compareSelectedNode: CompareNodeMatch | null = null;
+let compareSelection: CompareSelection | null = null;
+
+// Hover fires often and both visible sets can hold tens of thousands of entries,
+// so they are memoised on (classification version, active map, layer toggles).
+let compareClassificationVersion = 0;
+let compareVisibleLinksMemo: { key: string; links: CompareLinkClassified[] } | null = null;
+let compareVisiblePathsMemo: { key: string; paths: ComparePathClassified[] } | null = null;
 
 // Path data (loaded lazily)
 let compareOriginalPaths: CompareTravelPathSet | null = null;
@@ -6405,12 +6555,34 @@ const COMPARE_COLOR_UPDATED = 'rgba(80, 220, 255, 0.8)';
 const COMPARE_COLOR_COMMON = 'rgba(255, 220, 50, 0.8)';
 const COMPARE_LINK_ORIGINAL = 'rgba(255, 100, 80, 0.3)';
 const COMPARE_LINK_UPDATED = 'rgba(80, 220, 255, 0.3)';
+const COMPARE_SELECTION_COLOR = 'rgba(255, 255, 255, 0.95)';
+
+// TravelNodePathType (mod-playerbots src/Mgr/Travel/TravelNode.h)
+const COMPARE_LINK_TYPE_NAMES: Record<number, string> = {
+  0: 'none',
+  1: 'walk',
+  2: 'areaTrigger',
+  3: 'transport',
+  4: 'flightPath',
+  5: 'teleportSpell',
+  6: 'staticPortal',
+};
+
+/** Pixel slack around a link/path polyline when hit-testing a click or hover. */
+const COMPARE_EDGE_HIT_PX = 6;
+
+/** Cap on the clickable link list in the node detail panel. */
+const COMPARE_NODE_LINK_LIST_MAX = 30;
 
 // ── Compare DOM References ────────────────────────────────────────────────
 
 const $compareCanvas = $<HTMLCanvasElement>('compare-canvas');
 const $compareLoadBtn = $<HTMLButtonElement>('compare-load-btn');
 const $compareLoadStatus = $<HTMLElement>('compare-load-status');
+const $comparePickOriginalBtn = $<HTMLButtonElement>('compare-pick-original-btn');
+const $comparePickUpdatedBtn = $<HTMLButtonElement>('compare-pick-updated-btn');
+const $compareOriginalPath = $<HTMLElement>('compare-original-path');
+const $compareUpdatedPath = $<HTMLElement>('compare-updated-path');
 const $compareShowOriginal = $<HTMLInputElement>('compare-show-original');
 const $compareShowUpdated = $<HTMLInputElement>('compare-show-updated');
 const $compareShowCommon = $<HTMLInputElement>('compare-show-common');
@@ -6511,6 +6683,8 @@ function buildCompareMatchData(): void {
     list.push(match);
     compareMatchedByContinent.set(mapId, list);
   }
+  // Refresh auto-fit bounds in case an instance map is currently selected.
+  recomputeCompareAutoFitBounds();
 
   // Classify links: match between datasets using node name mapping
   const origNodeById = new Map(compareOriginalDataset.nodes.map(n => [n.id, n]));
@@ -6578,6 +6752,8 @@ function buildCompareMatchData(): void {
   }
 
   // Group links by continent
+  invalidateCompareVisibleSets();
+
   compareLinksByContinent = new Map();
   for (const cl of compareClassifiedLinks) {
     const list = compareLinksByContinent.get(cl.fromNode.map_id) || [];
@@ -6586,24 +6762,98 @@ function buildCompareMatchData(): void {
   }
 }
 
+// ── Compare Folder Selection ──────────────────────────────────────────────
+
+/** Update a path label element to reflect the currently selected folder. */
+function renderCompareFolderLabel(el: HTMLElement | null, folder: CompareDatasetInfo | null): void {
+  if (!el) return;
+  el.classList.remove('is-set', 'is-missing');
+  if (!folder) {
+    el.textContent = 'No folder selected';
+    el.title = '';
+    return;
+  }
+  el.textContent = folder.path;
+  el.title = folder.path;
+  if (folder.hasNodes) {
+    el.classList.add('is-set');
+  } else {
+    el.classList.add('is-missing');
+    el.textContent = `${folder.path}  ⚠ no playerbots_travelnode.sql found`;
+  }
+}
+
+/** Enable the Load button when at least one valid folder is selected. */
+function refreshCompareLoadButton(): void {
+  if (!$compareLoadBtn) return;
+  const hasValid =
+    (compareOriginalFolder?.hasNodes ?? false) || (compareUpdatedFolder?.hasNodes ?? false);
+  $compareLoadBtn.disabled = compareLoading || !hasValid;
+}
+
+async function pickCompareFolder(side: 'original' | 'updated'): Promise<void> {
+  try {
+    const folder = await window.electronAPI.compare.selectFolder();
+    if (!folder) return; // user canceled
+    if (side === 'original') {
+      compareOriginalFolder = folder;
+      renderCompareFolderLabel($compareOriginalPath, folder);
+    } else {
+      compareUpdatedFolder = folder;
+      renderCompareFolderLabel($compareUpdatedPath, folder);
+    }
+    refreshCompareLoadButton();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if ($compareLoadStatus) showResult($compareLoadStatus, false, `Error selecting folder: ${msg}`);
+  }
+}
+
+/**
+ * Pre-fill the two folder pickers from the bundled `sql export/` directory when
+ * it contains "Original"/"Updated" folders, so the previous one-click workflow
+ * still works. Only fills sides the user hasn't already chosen.
+ */
+async function prefillCompareFolders(): Promise<void> {
+  try {
+    const datasets = await window.electronAPI.compare.getAvailableDatasets();
+    if (!compareOriginalFolder) {
+      const original = datasets.find(d => /original/i.test(d.name));
+      if (original) {
+        compareOriginalFolder = original;
+        renderCompareFolderLabel($compareOriginalPath, original);
+      }
+    }
+    if (!compareUpdatedFolder) {
+      const updated = datasets.find(d => /updated/i.test(d.name));
+      if (updated) {
+        compareUpdatedFolder = updated;
+        renderCompareFolderLabel($compareUpdatedPath, updated);
+      }
+    }
+    refreshCompareLoadButton();
+  } catch {
+    // No bundled datasets / not available — folder pickers stay empty.
+  }
+}
+
 // ── Compare Data Loading ──────────────────────────────────────────────────
 
 async function loadCompareDatasets(): Promise<void> {
   if (compareLoading) return;
+
+  const original = compareOriginalFolder?.hasNodes ? compareOriginalFolder : null;
+  const updated = compareUpdatedFolder?.hasNodes ? compareUpdatedFolder : null;
+
+  if (!original && !updated) {
+    if ($compareLoadStatus) showResult($compareLoadStatus, false, 'Choose at least one folder containing a playerbots_travelnode.sql export.');
+    return;
+  }
+
   compareLoading = true;
   if ($compareLoadBtn) $compareLoadBtn.disabled = true;
-  if ($compareLoadStatus) showResult($compareLoadStatus, true, 'Scanning for datasets...');
 
   try {
-    const datasets = await window.electronAPI.compare.getAvailableDatasets();
-    const original = datasets.find(d => /original/i.test(d.name));
-    const updated = datasets.find(d => /updated/i.test(d.name));
-
-    if (!original && !updated) {
-      showResult($compareLoadStatus, false, 'Expected an "Original" or "Updated" folder in sql export/.');
-      return;
-    }
-
     if (original && updated) {
       compareSingleMode = 'both';
       showResult($compareLoadStatus, true, 'Parsing Original...');
@@ -6624,6 +6874,8 @@ async function loadCompareDatasets(): Promise<void> {
     compareDataSource = 'files';
     compareOriginalPaths = null;
     compareUpdatedPaths = null;
+    compareSelection = null;
+    clearComparePathBoundsCache();
 
     showResult($compareLoadStatus, true, 'Matching nodes...');
     buildCompareMatchData();
@@ -6649,12 +6901,13 @@ async function loadCompareDatasets(): Promise<void> {
 
     renderCompareStats();
     renderCompareCanvas();
+    renderCompareDetail();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     showResult($compareLoadStatus, false, `Error: ${msg}`);
   } finally {
     compareLoading = false;
-    if ($compareLoadBtn) $compareLoadBtn.disabled = false;
+    refreshCompareLoadButton();
   }
 }
 
@@ -6673,19 +6926,20 @@ async function loadComparePaths(source: 'original' | 'updated'): Promise<void> {
     if (compareDataSource === 'mysql') {
       paths = await window.electronAPI.compare.loadPathsFromMysql();
     } else {
-      const datasets = await window.electronAPI.compare.getAvailableDatasets();
-      // In single-dataset mode, both 'original' and 'updated' sources resolve to the one available folder.
+      // In single-dataset mode, both 'original' and 'updated' sources resolve to the one selected folder.
       const effectiveSource = compareSingleMode === 'original-only' ? 'original'
         : compareSingleMode === 'updated-only' ? 'updated'
         : source;
-      const ds = datasets.find(d => effectiveSource === 'original' ? /original/i.test(d.name) : /updated/i.test(d.name));
-      if (!ds) {
+      const folder = effectiveSource === 'original' ? compareOriginalFolder : compareUpdatedFolder;
+      if (!folder) {
         comparePathsLoading = false;
         return;
       }
-      paths = await window.electronAPI.compare.parseTravelPaths(ds.path);
+      paths = await window.electronAPI.compare.parseTravelPaths(folder.path);
     }
 
+    clearComparePathBoundsCache();
+    invalidateCompareVisibleSets();
     if (source === 'original') compareOriginalPaths = paths;
     else compareUpdatedPaths = paths;
     if (compareSingleMode !== 'both') {
@@ -6776,6 +7030,8 @@ function buildComparePathClassification(): void {
   }
 
   // Group by continent using first waypoint's map_id
+  invalidateCompareVisibleSets();
+
   comparePathsByContinent = new Map();
   for (const cp of compareClassifiedPaths) {
     const pathSet = cp.source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
@@ -6808,7 +7064,7 @@ function renderCompareStats(): void {
     ? commonWithDist.reduce((s, m) => s + m.distance, 0) / commonWithDist.length
     : 0;
 
-  const continentLabel = CONTINENT_BOUNDS[compareSelectedContinent]?.label || `Map ${compareSelectedContinent}`;
+  const continentLabel = getActiveCompareBounds()?.label || `Map ${compareSelectedContinent}`;
 
   if (compareSingleMode === 'both') {
     $compareStats.innerHTML = `
@@ -6839,35 +7095,96 @@ function renderCompareStats(): void {
   }
 }
 
-// ── Compare Node Detail Panel ─────────────────────────────────────────────
+// -- Compare Selection Detail Panel ----------------------------------------
 
-function renderCompareNodeDetail(): void {
+function getCompareDataset(source: 'original' | 'updated'): CompareTravelNodeDataset | null {
+  return source === 'original' ? compareOriginalDataset : compareUpdatedDataset;
+}
+
+function getCompareNodeById(source: 'original' | 'updated', id: number): CompareTravelNode | null {
+  return getCompareDataset(source)?.nodes.find(n => n.id === id) ?? null;
+}
+
+function compareSourceLabel(source: 'original' | 'updated'): string {
+  return source === 'original' ? 'Original' : 'Updated';
+}
+
+function compareMatchTypeHtml(matchType: CompareLinkClassified['matchType']): string {
+  if (matchType === 'common') return `<span style="color:${COMPARE_COLOR_COMMON}">Common</span>`;
+  if (matchType === 'original-only') return `<span style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span>`;
+  return `<span style="color:${COMPARE_COLOR_UPDATED}">Updated only</span>`;
+}
+
+function compareLinkTypeLabel(type: number): string {
+  const name = COMPARE_LINK_TYPE_NAMES[type];
+  return name ? `${escapeHtml(name)} <span class="detail-label">(${type})</span>` : `unknown (${type})`;
+}
+
+function compareNodeRefHtml(source: 'original' | 'updated', id: number): string {
+  const node = getCompareNodeById(source, id);
+  if (!node) return `<span class="detail-label">missing node ${id}</span>`;
+  return `<button type="button" class="compare-jump" data-compare-jump="node" data-source="${source}" data-id="${id}">${escapeHtml(node.name)}</button> <span class="detail-label">(id ${id})</span>`;
+}
+
+function compareCoordHtml(node: CompareTravelNode): string {
+  return `<div class="detail-coord">Map ${node.map_id}: ${node.x.toFixed(1)}, ${node.y.toFixed(1)}, ${node.z.toFixed(1)}</div>`;
+}
+
+function findCompareClassifiedLink(source: 'original' | 'updated', nodeId: number, toNodeId: number): CompareLinkClassified | null {
+  return compareClassifiedLinks.find(cl =>
+    cl.source === source && cl.link.node_id === nodeId && cl.link.to_node_id === toNodeId) ?? null;
+}
+
+/** Classified path for a link key, falling back to an unclassified entry when only one side is loaded. */
+function findComparePathEntry(source: 'original' | 'updated', key: string): ComparePathClassified | null {
+  const classified = compareClassifiedPaths.find(cp => cp.source === source && cp.key === key);
+  if (classified) return classified;
+  const set = source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
+  if (!set?.[key]) return null;
+  return { key, source, matchType: source === 'original' ? 'original-only' : 'updated-only' };
+}
+
+/** Links touching the selected node, with the duplicate "common" copy removed. */
+function getCompareNodeLinks(m: CompareNodeMatch): CompareLinkClassified[] {
+  return compareClassifiedLinks.filter((cl) => {
+    if (cl.matchType === 'common' && cl.source === 'updated') return false;
+    const node = cl.source === 'original' ? m.original : m.updated;
+    if (!node) return false;
+    return cl.link.node_id === node.id || cl.link.to_node_id === node.id;
+  });
+}
+
+function compareJumpLinkAttrs(cl: CompareLinkClassified): string {
+  return `data-compare-jump="link" data-source="${cl.source}" data-from="${cl.link.node_id}" data-to="${cl.link.to_node_id}"`;
+}
+
+function renderCompareDetail(): void {
   if (!$compareNodeDetail) return;
 
-  if (!compareSelectedNode) {
-    $compareNodeDetail.innerHTML = '<p class="placeholder">Click a node on the map</p>';
+  if (!compareSelection) {
+    $compareNodeDetail.innerHTML = '<p class="placeholder">Click a node, link, or path on the map</p>';
     return;
   }
 
-  const m = compareSelectedNode;
+  if (compareSelection.kind === 'node') $compareNodeDetail.innerHTML = buildCompareNodeDetailHtml(compareSelection.node);
+  else if (compareSelection.kind === 'link') $compareNodeDetail.innerHTML = buildCompareLinkDetailHtml(compareSelection.link);
+  else $compareNodeDetail.innerHTML = buildComparePathDetailHtml(compareSelection.path);
+}
+
+function buildCompareNodeDetailHtml(m: CompareNodeMatch): string {
   const node = m.original || m.updated!;
-  const name = escapeHtml(node.name);
-  let html = `<div class="detail-name">${name}</div>`;
-  html += `<div><span class="detail-label">Type: </span>`;
-  if (m.matchType === 'common') html += `<span style="color:${COMPARE_COLOR_COMMON}">Common</span>`;
-  else if (m.matchType === 'original-only') html += `<span style="color:${COMPARE_COLOR_ORIGINAL}">Original only</span>`;
-  else html += `<span style="color:${COMPARE_COLOR_UPDATED}">Updated only</span>`;
-  html += `</div>`;
+  let html = `<div class="detail-name">${escapeHtml(node.name)}</div>`;
+  html += `<div><span class="detail-label">Selection: </span>Node &middot; ${compareMatchTypeHtml(m.matchType)}</div>`;
 
   if (m.original) {
     html += `<div class="detail-section"><strong>Original</strong> (id ${m.original.id})</div>`;
-    html += `<div class="detail-coord">Map ${m.original.map_id}: ${m.original.x.toFixed(1)}, ${m.original.y.toFixed(1)}, ${m.original.z.toFixed(1)}</div>`;
+    html += compareCoordHtml(m.original);
     html += `<div><span class="detail-label">linked: </span>${m.original.linked}</div>`;
   }
 
   if (m.updated) {
     html += `<div class="detail-section"><strong>Updated</strong> (id ${m.updated.id})</div>`;
-    html += `<div class="detail-coord">Map ${m.updated.map_id}: ${m.updated.x.toFixed(1)}, ${m.updated.y.toFixed(1)}, ${m.updated.z.toFixed(1)}</div>`;
+    html += compareCoordHtml(m.updated);
     html += `<div><span class="detail-label">linked: </span>${m.updated.linked}</div>`;
   }
 
@@ -6885,8 +7202,163 @@ function renderCompareNodeDetail(): void {
     html += `<div><span class="detail-label">Updated links: </span>${updLinks}</div>`;
   }
 
-  $compareNodeDetail.innerHTML = html;
+  // Clickable list so a specific edge can be picked without hitting a thin line on the map.
+  const nodeLinks = getCompareNodeLinks(m);
+  if (nodeLinks.length > 0) {
+    const shown = nodeLinks.slice(0, COMPARE_NODE_LINK_LIST_MAX);
+    html += `<div class="detail-section"><strong>Links</strong> (${nodeLinks.length})</div>`;
+    html += `<div class="compare-link-list">`;
+    for (const cl of shown) {
+      const own = cl.source === 'original' ? m.original! : m.updated!;
+      const outgoing = cl.link.node_id === own.id;
+      const other = outgoing ? cl.toNode : cl.fromNode;
+      const arrow = outgoing ? '&rarr;' : '&larr;';
+      const color = cl.matchType === 'common' ? COMPARE_COLOR_COMMON
+        : cl.matchType === 'original-only' ? COMPARE_COLOR_ORIGINAL
+        : COMPARE_COLOR_UPDATED;
+      const typeName = COMPARE_LINK_TYPE_NAMES[cl.link.type] || String(cl.link.type);
+      html += `<button type="button" class="compare-link-row" ${compareJumpLinkAttrs(cl)} title="${compareSourceLabel(cl.source)} - ${escapeHtml(typeName)} - ${cl.link.node_id} to ${cl.link.to_node_id}">`;
+      html += `<span class="compare-link-dot" style="background:${color}"></span>`;
+      html += `<span class="compare-link-arrow">${arrow}</span>`;
+      html += `<span class="compare-link-name">${escapeHtml(other.name)}</span>`;
+      html += `<span class="compare-link-meta">${cl.link.distance.toFixed(0)}</span>`;
+      html += `</button>`;
+    }
+    if (nodeLinks.length > shown.length) {
+      html += `<div class="detail-label">&hellip;and ${nodeLinks.length - shown.length} more</div>`;
+    }
+    html += `</div>`;
+  }
+
+  return html;
 }
+
+function buildCompareLinkDetailHtml(cl: CompareLinkClassified): string {
+  const l = cl.link;
+  const key = `${l.node_id}-${l.to_node_id}`;
+
+  let html = `<div class="detail-name">${escapeHtml(cl.fromNode.name)} &rarr; ${escapeHtml(cl.toNode.name)}</div>`;
+  html += `<div><span class="detail-label">Selection: </span>Link &middot; ${compareMatchTypeHtml(cl.matchType)}</div>`;
+  html += `<div><span class="detail-label">Dataset: </span>${compareSourceLabel(cl.source)}</div>`;
+
+  html += `<div class="detail-section"><strong>Endpoints</strong></div>`;
+  html += `<div><span class="detail-label">From: </span>${compareNodeRefHtml(cl.source, l.node_id)}</div>`;
+  html += compareCoordHtml(cl.fromNode);
+  html += `<div><span class="detail-label">To: </span>${compareNodeRefHtml(cl.source, l.to_node_id)}</div>`;
+  html += compareCoordHtml(cl.toNode);
+
+  const dx = cl.toNode.x - cl.fromNode.x;
+  const dy = cl.toNode.y - cl.fromNode.y;
+  const dz = cl.toNode.z - cl.fromNode.z;
+  const straight = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+  html += `<div class="detail-section"><strong>playerbots_travelnode_link</strong></div>`;
+  html += `<div><span class="detail-label">type: </span>${compareLinkTypeLabel(l.type)}</div>`;
+  html += `<div><span class="detail-label">object: </span>${l.object}</div>`;
+  html += `<div><span class="detail-label">distance: </span>${l.distance.toFixed(2)}</div>`;
+  html += `<div><span class="detail-label">swim_distance: </span>${l.swim_distance.toFixed(2)}</div>`;
+  html += `<div><span class="detail-label">extra_cost: </span>${l.extra_cost.toFixed(2)}</div>`;
+  html += `<div><span class="detail-label">calculated: </span>${l.calculated ? 'yes' : 'no'}</div>`;
+  html += `<div><span class="detail-label">max_creature: </span>${l.max_creature_0} / ${l.max_creature_1} / ${l.max_creature_2}</div>`;
+  html += `<div><span class="detail-label">straight line: </span>${straight.toFixed(1)} units</div>`;
+
+  const reverse = findCompareClassifiedLink(cl.source, l.to_node_id, l.node_id);
+  html += `<div><span class="detail-label">reverse link: </span>`;
+  html += reverse
+    ? `<button type="button" class="compare-jump" ${compareJumpLinkAttrs(reverse)}>select ${l.to_node_id} &rarr; ${l.node_id}</button>`
+    : 'none';
+  html += `</div>`;
+
+  const pathEntry = findComparePathEntry(cl.source, key);
+  if (pathEntry) {
+    const waypoints = getComparePathWaypoints(pathEntry);
+    html += `<div><span class="detail-label">path: </span><button type="button" class="compare-jump" data-compare-jump="path" data-source="${pathEntry.source}" data-key="${key}">select ${waypoints ? waypoints.length : 0} waypoints</button></div>`;
+  } else if (compareOriginalPaths || compareUpdatedPaths) {
+    html += `<div><span class="detail-label">path: </span>none stored</div>`;
+  }
+
+  html += `<div class="detail-section detail-sql">WHERE node_id = ${l.node_id} AND to_node_id = ${l.to_node_id}</div>`;
+  return html;
+}
+
+function buildComparePathDetailHtml(cp: ComparePathClassified): string {
+  const waypoints = getComparePathWaypoints(cp);
+  const [fromId, toId] = cp.key.split('-').map(Number);
+  const fromNode = getCompareNodeById(cp.source, fromId);
+  const toNode = getCompareNodeById(cp.source, toId);
+
+  const fromName = fromNode ? escapeHtml(fromNode.name) : `#${fromId}`;
+  const toName = toNode ? escapeHtml(toNode.name) : `#${toId}`;
+
+  let html = `<div class="detail-name">${fromName} &rArr; ${toName}</div>`;
+  html += `<div><span class="detail-label">Selection: </span>Path &middot; ${compareMatchTypeHtml(cp.matchType)}</div>`;
+  html += `<div><span class="detail-label">Dataset: </span>${compareSourceLabel(cp.source)}</div>`;
+
+  html += `<div class="detail-section"><strong>Endpoints</strong></div>`;
+  html += `<div><span class="detail-label">From: </span>${compareNodeRefHtml(cp.source, fromId)}</div>`;
+  html += `<div><span class="detail-label">To: </span>${compareNodeRefHtml(cp.source, toId)}</div>`;
+
+  html += `<div class="detail-section"><strong>playerbots_travelnode_path</strong></div>`;
+  if (!waypoints) {
+    html += `<div class="detail-label">No waypoints stored</div>`;
+  } else {
+    let length = 0;
+    for (let i = 1; i < waypoints.length; i++) {
+      const a = waypoints[i - 1];
+      const b = waypoints[i];
+      length += Math.sqrt((b.x - a.x) ** 2 + (b.y - a.y) ** 2 + (b.z - a.z) ** 2);
+    }
+    const first = waypoints[0];
+    const last = waypoints[waypoints.length - 1];
+    const maps = [...new Set(waypoints.map(w => w.map_id))];
+
+    html += `<div><span class="detail-label">waypoints: </span>${waypoints.length}</div>`;
+    html += `<div><span class="detail-label">path length: </span>${length.toFixed(1)} units</div>`;
+    html += `<div><span class="detail-label">maps: </span>${maps.join(', ')}</div>`;
+    html += `<div><span class="detail-label">first waypoint</span></div>`;
+    html += `<div class="detail-coord">${first.x.toFixed(1)}, ${first.y.toFixed(1)}, ${first.z.toFixed(1)}</div>`;
+    html += `<div><span class="detail-label">last waypoint</span></div>`;
+    html += `<div class="detail-coord">${last.x.toFixed(1)}, ${last.y.toFixed(1)}, ${last.z.toFixed(1)}</div>`;
+  }
+
+  const link = findCompareClassifiedLink(cp.source, fromId, toId);
+  if (link) {
+    html += `<div><span class="detail-label">link: </span><button type="button" class="compare-jump" ${compareJumpLinkAttrs(link)}>select link row</button></div>`;
+  }
+
+  html += `<div class="detail-section detail-sql">WHERE node_id = ${fromId} AND to_node_id = ${toId}</div>`;
+  return html;
+}
+
+/** Jump buttons inside the detail panel re-target the selection. */
+$compareNodeDetail?.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-compare-jump]');
+  if (!btn) return;
+
+  const source: 'original' | 'updated' = btn.dataset.source === 'updated' ? 'updated' : 'original';
+  const kind = btn.dataset.compareJump;
+
+  if (kind === 'node') {
+    const id = Number(btn.dataset.id);
+    const match = compareMatchedNodes.find(m =>
+      (source === 'original' ? m.original?.id : m.updated?.id) === id);
+    if (!match) return;
+    compareSelection = { kind: 'node', node: match };
+  } else if (kind === 'link') {
+    const link = findCompareClassifiedLink(source, Number(btn.dataset.from), Number(btn.dataset.to));
+    if (!link) return;
+    compareSelection = { kind: 'link', link };
+  } else if (kind === 'path') {
+    const path = findComparePathEntry(source, btn.dataset.key || '');
+    if (!path) return;
+    compareSelection = { kind: 'path', path };
+  } else {
+    return;
+  }
+
+  renderCompareCanvas();
+  renderCompareDetail();
+});
 
 // ── Compare Viewport Helpers ──────────────────────────────────────────────
 
@@ -6901,7 +7373,7 @@ function getCompareClampedPan(viewport: MapViewport, canvasWidth: number, canvas
 
 function isComparePannable(): boolean {
   if (!$compareCanvas) return false;
-  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  const bounds = getActiveCompareBounds();
   if (!bounds) return false;
   const W = $compareCanvas.width || $compareCanvas.clientWidth;
   const H = $compareCanvas.height || $compareCanvas.clientHeight;
@@ -6927,7 +7399,7 @@ function getCompareRenderLayout(W: number, H: number, bounds: (typeof CONTINENT_
 function syncCompareViewState(W?: number, H?: number): void {
   compareZoom = clamp(compareZoom, COMPARE_MIN_ZOOM, COMPARE_MAX_ZOOM);
   if (W && H) {
-    const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+    const bounds = getActiveCompareBounds();
     if (bounds) {
       const frame = getMapViewport(W, H, bounds, compareSelectedContinent);
       const pan = getCompareClampedPan(frame, W, H);
@@ -6953,7 +7425,7 @@ function compareProjectToViewport(
 
 function zoomCompare(nextZoom: number, anchorX?: number, anchorY?: number): void {
   if (!$compareCanvas) return;
-  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  const bounds = getActiveCompareBounds();
   if (!bounds) return;
 
   const targetZoom = clamp(nextZoom, COMPARE_MIN_ZOOM, COMPARE_MAX_ZOOM);
@@ -6988,6 +7460,128 @@ function zoomCompare(nextZoom: number, anchorX?: number, anchorY?: number): void
   renderCompareCanvas();
 }
 
+// ── Compare Visible Sets & Geometry ───────────────────────────────────────
+
+/** Links on the active map that the current layer toggles actually draw. */
+function getCompareVisibleLinks(): CompareLinkClassified[] {
+  const showCommon = !!$compareShowCommonLinks?.checked;
+  const showOrig = !!$compareShowOriginalLinks?.checked;
+  const showUpd = !!$compareShowUpdatedLinks?.checked;
+  if (!showCommon && !showOrig && !showUpd) return [];
+
+  const memoKey = compareVisibleSetKey(showCommon, showOrig, showUpd);
+  if (compareVisibleLinksMemo?.key === memoKey) return compareVisibleLinksMemo.links;
+
+  const links = compareLinksByContinent.get(compareSelectedContinent) || [];
+  const visible = links.filter((cl) => {
+    // Common links exist on both sides; only the original copy is drawn.
+    if (cl.matchType === 'common') return showCommon && cl.source === 'original';
+    if (cl.matchType === 'original-only') return showOrig;
+    return showUpd;
+  });
+
+  compareVisibleLinksMemo = { key: memoKey, links: visible };
+  return visible;
+}
+
+/** Waypoint polylines on the active map that the current layer toggles actually draw. */
+function getCompareVisiblePaths(): ComparePathClassified[] {
+  const showCommon = !!$compareShowCommonPaths?.checked;
+  const showOrig = !!$compareShowOriginalPaths?.checked;
+  const showUpd = !!$compareShowUpdatedPaths?.checked;
+  if (!showCommon && !showOrig && !showUpd) return [];
+  if (!compareOriginalPaths && !compareUpdatedPaths) return [];
+
+  const memoKey = compareVisibleSetKey(showCommon, showOrig, showUpd);
+  if (compareVisiblePathsMemo?.key === memoKey) return compareVisiblePathsMemo.paths;
+
+  if (compareClassifiedPaths.length > 0) {
+    const list = comparePathsByContinent.get(compareSelectedContinent) || [];
+    const visible = list.filter((cp) => {
+      if (cp.matchType === 'common') return showCommon && cp.source === 'original';
+      if (cp.matchType === 'original-only') return showOrig;
+      return showUpd;
+    });
+    compareVisiblePathsMemo = { key: memoKey, paths: visible };
+    return visible;
+  }
+
+  // Only one side is loaded, so nothing is classified yet — show it unlabelled.
+  const out: ComparePathClassified[] = [];
+  const collect = (set: CompareTravelPathSet | null, source: 'original' | 'updated') => {
+    if (!set) return;
+    for (const key of Object.keys(set)) {
+      const waypoints = set[key];
+      if (!waypoints || waypoints.length < 2) continue;
+      if (waypoints[0].map_id !== compareSelectedContinent) continue;
+      out.push({ key, source, matchType: source === 'original' ? 'original-only' : 'updated-only' });
+    }
+  };
+  if (showOrig) collect(compareOriginalPaths, 'original');
+  if (showUpd) collect(compareUpdatedPaths, 'updated');
+  compareVisiblePathsMemo = { key: memoKey, paths: out };
+  return out;
+}
+
+function getComparePathWaypoints(cp: ComparePathClassified): { map_id: number; x: number; y: number; z: number }[] | null {
+  const set = cp.source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
+  const waypoints = set?.[cp.key];
+  return waypoints && waypoints.length >= 2 ? waypoints : null;
+}
+
+function invalidateCompareVisibleSets(): void {
+  compareClassificationVersion++;
+  compareVisibleLinksMemo = null;
+  compareVisiblePathsMemo = null;
+}
+
+function compareVisibleSetKey(a: boolean, b: boolean, c: boolean): string {
+  return `${compareClassificationVersion}|${compareSelectedContinent}|${a ? 1 : 0}${b ? 1 : 0}${c ? 1 : 0}`;
+}
+
+/** World-space bounding box per path, so hover hit-testing can reject most paths cheaply. */
+const comparePathBoundsCache = new Map<string, { minX: number; maxX: number; minY: number; maxY: number }>();
+
+function clearComparePathBoundsCache(): void {
+  comparePathBoundsCache.clear();
+}
+
+function getComparePathWorldBounds(cp: ComparePathClassified): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  const cacheKey = `${cp.source}:${cp.key}`;
+  const cached = comparePathBoundsCache.get(cacheKey);
+  if (cached) return cached;
+
+  const waypoints = getComparePathWaypoints(cp);
+  if (!waypoints) return null;
+
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const wp of waypoints) {
+    if (wp.x < minX) minX = wp.x;
+    if (wp.x > maxX) maxX = wp.x;
+    if (wp.y < minY) minY = wp.y;
+    if (wp.y > maxY) maxY = wp.y;
+  }
+
+  const box = { minX, maxX, minY, maxY };
+  comparePathBoundsCache.set(cacheKey, box);
+  return box;
+}
+
+function getCompareEdgeColor(matchType: CompareLinkClassified['matchType'], isPath: boolean): string {
+  if (matchType === 'common') return isPath ? 'rgba(255, 220, 50, 0.45)' : 'rgba(255, 220, 50, 0.35)';
+  return matchType === 'original-only' ? COMPARE_LINK_ORIGINAL : COMPARE_LINK_UPDATED;
+}
+
+/** Shortest distance in canvas pixels from a point to the segment a→b. */
+function distanceToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq < 1e-9) return Math.hypot(px - ax, py - ay);
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lengthSq, 0, 1);
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
 // ── Compare Canvas Rendering ──────────────────────────────────────────────
 
 function renderCompareCanvas(): void {
@@ -7004,8 +7598,25 @@ function renderCompareCanvas(): void {
   const ctx = $compareCanvas.getContext('2d');
   if (!ctx) return;
 
-  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
-  if (!bounds) return;
+  const bounds = getActiveCompareBounds();
+  if (!bounds) {
+    // Instance/dungeon map: bounds come from the matched node set, which is
+    // empty until datasets are loaded (or this map has no nodes at all).
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#08111d';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    const name = getMapName(compareSelectedContinent);
+    if (!compareOriginalDataset || !compareUpdatedDataset) {
+      ctx.fillText(`Load datasets to view ${name} travel nodes`, W / 2, H / 2);
+    } else {
+      ctx.fillText(`No travel nodes on ${name} in either dataset`, W / 2, H / 2);
+    }
+    ctx.textAlign = 'left';
+    return;
+  }
 
   syncCompareViewState(W, H);
   const layout = getCompareRenderLayout(W, H, bounds, compareSelectedContinent);
@@ -7057,27 +7668,14 @@ function renderCompareCanvas(): void {
   }
 
   // ── Draw links ──────────────────────────────────────────────────────────
-  const showCommonLinks = $compareShowCommonLinks?.checked;
-  const showOrigLinks = $compareShowOriginalLinks?.checked;
-  const showUpdLinks = $compareShowUpdatedLinks?.checked;
-
-  if (showCommonLinks || showOrigLinks || showUpdLinks) {
-    const links = compareLinksByContinent.get(compareSelectedContinent) || [];
-
+  const visibleLinks = getCompareVisibleLinks();
+  if (visibleLinks.length > 0) {
     ctx.save();
     ctx.lineWidth = 1;
-    for (const cl of links) {
-      if (cl.matchType === 'common' && !showCommonLinks) continue;
-      if (cl.matchType === 'original-only' && !showOrigLinks) continue;
-      if (cl.matchType === 'updated-only' && !showUpdLinks) continue;
-      // For common links, only draw once (from the original source to avoid duplicates)
-      if (cl.matchType === 'common' && cl.source === 'updated') continue;
-
+    for (const cl of visibleLinks) {
       const p1 = compareProjectToViewport(cl.fromNode.x, cl.fromNode.y, bounds, content);
       const p2 = compareProjectToViewport(cl.toNode.x, cl.toNode.y, bounds, content);
-      if (cl.matchType === 'common') ctx.strokeStyle = 'rgba(255, 220, 50, 0.35)';
-      else if (cl.matchType === 'original-only') ctx.strokeStyle = COMPARE_LINK_ORIGINAL;
-      else ctx.strokeStyle = COMPARE_LINK_UPDATED;
+      ctx.strokeStyle = getCompareEdgeColor(cl.matchType, false);
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
       ctx.lineTo(p2.x, p2.y);
@@ -7087,20 +7685,15 @@ function renderCompareCanvas(): void {
   }
 
   // ── Draw paths (detailed waypoint polylines) ────────────────────────────
-  const showCommonPaths = $compareShowCommonPaths?.checked;
-  const showOrigPaths = $compareShowOriginalPaths?.checked;
-  const showUpdPaths = $compareShowUpdatedPaths?.checked;
-
-  if ((showCommonPaths || showOrigPaths || showUpdPaths) && (compareOriginalPaths || compareUpdatedPaths)) {
+  const visiblePaths = getCompareVisiblePaths();
+  if (visiblePaths.length > 0) {
     ctx.save();
     ctx.lineWidth = 1;
+    for (const cp of visiblePaths) {
+      const waypoints = getComparePathWaypoints(cp);
+      if (!waypoints || waypoints[0].map_id !== compareSelectedContinent) continue;
 
-    const drawWaypoints = (pathSet: CompareTravelPathSet, key: string, color: string) => {
-      const waypoints = pathSet[key];
-      if (!waypoints || waypoints.length < 2) return;
-      if (waypoints[0].map_id !== compareSelectedContinent) return;
-
-      ctx.strokeStyle = color;
+      ctx.strokeStyle = getCompareEdgeColor(cp.matchType, true);
       ctx.beginPath();
       const p0 = compareProjectToViewport(waypoints[0].x, waypoints[0].y, bounds, content);
       ctx.moveTo(p0.x, p0.y);
@@ -7109,42 +7702,12 @@ function renderCompareCanvas(): void {
         ctx.lineTo(p.x, p.y);
       }
       ctx.stroke();
-    };
-
-    // If classification is available, use it for common/orig-only/upd-only coloring
-    if (compareClassifiedPaths.length > 0) {
-      const continentPaths = comparePathsByContinent.get(compareSelectedContinent) || [];
-      for (const cp of continentPaths) {
-        if (cp.matchType === 'common' && !showCommonPaths) continue;
-        if (cp.matchType === 'original-only' && !showOrigPaths) continue;
-        if (cp.matchType === 'updated-only' && !showUpdPaths) continue;
-        // For common paths, only draw once (from original source)
-        if (cp.matchType === 'common' && cp.source === 'updated') continue;
-
-        const pathSet = cp.source === 'original' ? compareOriginalPaths : compareUpdatedPaths;
-        if (!pathSet) continue;
-
-        const color = cp.matchType === 'common' ? 'rgba(255, 220, 50, 0.45)'
-          : cp.matchType === 'original-only' ? COMPARE_LINK_ORIGINAL
-          : COMPARE_LINK_UPDATED;
-        drawWaypoints(pathSet, cp.key, color);
-      }
-    } else {
-      // Fallback: draw all paths from each loaded dataset without classification
-      if (showOrigPaths && compareOriginalPaths) {
-        for (const key of Object.keys(compareOriginalPaths)) {
-          drawWaypoints(compareOriginalPaths, key, COMPARE_LINK_ORIGINAL);
-        }
-      }
-      if (showUpdPaths && compareUpdatedPaths) {
-        for (const key of Object.keys(compareUpdatedPaths)) {
-          drawWaypoints(compareUpdatedPaths, key, COMPARE_LINK_UPDATED);
-        }
-      }
     }
-
     ctx.restore();
   }
+
+  // ── Highlight the selected link / path ──────────────────────────────────
+  drawCompareEdgeSelection(ctx, bounds, content);
 
   // ── Draw nodes ──────────────────────────────────────────────────────────
   const showOrig = $compareShowOriginal?.checked;
@@ -7176,8 +7739,9 @@ function renderCompareCanvas(): void {
   }
 
   // Selected node highlight
-  if (compareSelectedNode) {
-    const selNode = compareSelectedNode.original || compareSelectedNode.updated!;
+  const selectedMatch = compareSelection?.kind === 'node' ? compareSelection.node : null;
+  if (selectedMatch) {
+    const selNode = selectedMatch.original || selectedMatch.updated!;
     if (selNode.map_id === compareSelectedContinent) {
       const { x, y } = compareProjectToViewport(selNode.x, selNode.y, bounds, content);
       ctx.beginPath();
@@ -7187,9 +7751,9 @@ function renderCompareCanvas(): void {
       ctx.stroke();
 
       // If common and positions differ, draw line between original and updated positions
-      if (compareSelectedNode.matchType === 'common' && compareSelectedNode.original && compareSelectedNode.updated && compareSelectedNode.distance > 1) {
-        const origPos = compareProjectToViewport(compareSelectedNode.original.x, compareSelectedNode.original.y, bounds, content);
-        const updPos = compareProjectToViewport(compareSelectedNode.updated.x, compareSelectedNode.updated.y, bounds, content);
+      if (selectedMatch.matchType === 'common' && selectedMatch.original && selectedMatch.updated && selectedMatch.distance > 1) {
+        const origPos = compareProjectToViewport(selectedMatch.original.x, selectedMatch.original.y, bounds, content);
+        const updPos = compareProjectToViewport(selectedMatch.updated.x, selectedMatch.updated.y, bounds, content);
         ctx.save();
         ctx.setLineDash([4, 4]);
         ctx.strokeStyle = '#fff';
@@ -7223,11 +7787,89 @@ function renderCompareCanvas(): void {
   ctx.restore(); // Clip
 }
 
+/** Outline whichever link or path is selected, with an arrow showing its direction. */
+function drawCompareEdgeSelection(
+  ctx: CanvasRenderingContext2D,
+  bounds: (typeof CONTINENT_BOUNDS)[number],
+  content: MapViewport,
+): void {
+  if (!compareSelection || compareSelection.kind === 'node') return;
+
+  const points: { x: number; y: number }[] = [];
+  if (compareSelection.kind === 'link') {
+    const cl = compareSelection.link;
+    if (cl.fromNode.map_id !== compareSelectedContinent) return;
+    points.push(compareProjectToViewport(cl.fromNode.x, cl.fromNode.y, bounds, content));
+    points.push(compareProjectToViewport(cl.toNode.x, cl.toNode.y, bounds, content));
+  } else {
+    const waypoints = getComparePathWaypoints(compareSelection.path);
+    if (!waypoints || waypoints[0].map_id !== compareSelectedContinent) return;
+    for (const wp of waypoints) points.push(compareProjectToViewport(wp.x, wp.y, bounds, content));
+  }
+  if (points.length < 2) return;
+
+  ctx.save();
+
+  // Dark casing first so the white highlight reads over bright map art.
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+  ctx.stroke();
+
+  ctx.strokeStyle = COMPARE_SELECTION_COLOR;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Endpoints: hollow circle at the source, filled at the destination.
+  const first = points[0];
+  const last = points[points.length - 1];
+  ctx.fillStyle = '#08111d';
+  ctx.beginPath();
+  ctx.arc(first.x, first.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = COMPARE_SELECTION_COLOR;
+  ctx.beginPath();
+  ctx.arc(last.x, last.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Waypoint ticks make it obvious how detailed the selected path is.
+  if (compareSelection.kind === 'path' && points.length <= 400) {
+    for (let i = 1; i < points.length - 1; i++) {
+      ctx.beginPath();
+      ctx.arc(points[i].x, points[i].y, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Direction arrow at the middle of the run.
+  const mid = Math.max(1, Math.floor(points.length / 2));
+  const a = points[mid - 1];
+  const b = points[mid];
+  const angle = Math.atan2(b.y - a.y, b.x - a.x);
+  const cx = (a.x + b.x) / 2;
+  const cy = (a.y + b.y) / 2;
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  ctx.beginPath();
+  ctx.moveTo(7, 0);
+  ctx.lineTo(-4, 4.5);
+  ctx.lineTo(-4, -4.5);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
 // ── Compare Hit Testing ───────────────────────────────────────────────────
 
 function findCompareNodeAtPoint(canvasX: number, canvasY: number): CompareNodeMatch | null {
   if (!$compareCanvas) return null;
-  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  const bounds = getActiveCompareBounds();
   if (!bounds) return null;
 
   const W = $compareCanvas.width;
@@ -7263,9 +7905,122 @@ function findCompareNodeAtPoint(canvasX: number, canvasY: number): CompareNodeMa
   return closest;
 }
 
+/** Canvas-space layout for the active map, or null when nothing is drawable. */
+function getCompareHitLayout(): { bounds: (typeof CONTINENT_BOUNDS)[number]; content: MapViewport } | null {
+  if (!$compareCanvas) return null;
+  const bounds = getActiveCompareBounds();
+  if (!bounds) return null;
+  const layout = getCompareRenderLayout($compareCanvas.width, $compareCanvas.height, bounds, compareSelectedContinent);
+  return { bounds, content: layout.content };
+}
+
+function findCompareLinkAtPoint(canvasX: number, canvasY: number): CompareLinkClassified | null {
+  const layout = getCompareHitLayout();
+  if (!layout) return null;
+
+  let closest: CompareLinkClassified | null = null;
+  let closestDist = COMPARE_EDGE_HIT_PX;
+
+  for (const cl of getCompareVisibleLinks()) {
+    const p1 = compareProjectToViewport(cl.fromNode.x, cl.fromNode.y, layout.bounds, layout.content);
+    const p2 = compareProjectToViewport(cl.toNode.x, cl.toNode.y, layout.bounds, layout.content);
+    const dist = distanceToSegment(canvasX, canvasY, p1.x, p1.y, p2.x, p2.y);
+    if (dist < closestDist) {
+      closestDist = dist;
+      closest = cl;
+    }
+  }
+
+  return closest;
+}
+
+function findComparePathAtPoint(canvasX: number, canvasY: number): ComparePathClassified | null {
+  const layout = getCompareHitLayout();
+  if (!layout) return null;
+
+  let closest: ComparePathClassified | null = null;
+  let closestDist = COMPARE_EDGE_HIT_PX;
+
+  for (const cp of getCompareVisiblePaths()) {
+    const waypoints = getComparePathWaypoints(cp);
+    if (!waypoints || waypoints[0].map_id !== compareSelectedContinent) continue;
+
+    // Reject paths whose projected bounding box is nowhere near the cursor.
+    const box = getComparePathWorldBounds(cp);
+    if (box) {
+      const cornerA = compareProjectToViewport(box.minX, box.minY, layout.bounds, layout.content);
+      const cornerB = compareProjectToViewport(box.maxX, box.maxY, layout.bounds, layout.content);
+      const left = Math.min(cornerA.x, cornerB.x) - COMPARE_EDGE_HIT_PX;
+      const right = Math.max(cornerA.x, cornerB.x) + COMPARE_EDGE_HIT_PX;
+      const top = Math.min(cornerA.y, cornerB.y) - COMPARE_EDGE_HIT_PX;
+      const bottom = Math.max(cornerA.y, cornerB.y) + COMPARE_EDGE_HIT_PX;
+      if (canvasX < left || canvasX > right || canvasY < top || canvasY > bottom) continue;
+    }
+
+    let prev = compareProjectToViewport(waypoints[0].x, waypoints[0].y, layout.bounds, layout.content);
+    for (let i = 1; i < waypoints.length; i++) {
+      const cur = compareProjectToViewport(waypoints[i].x, waypoints[i].y, layout.bounds, layout.content);
+      const dist = distanceToSegment(canvasX, canvasY, prev.x, prev.y, cur.x, cur.y);
+      if (dist < closestDist) {
+        closestDist = dist;
+        closest = cp;
+      }
+      prev = cur;
+    }
+  }
+
+  return closest;
+}
+
+/**
+ * Resolve what the user clicked, preferring the most specific thing under the
+ * cursor: node, then path (a waypoint polyline), then the straight link.
+ */
+function findCompareSelectionAtPoint(canvasX: number, canvasY: number): CompareSelection | null {
+  const node = findCompareNodeAtPoint(canvasX, canvasY);
+  if (node) return { kind: 'node', node };
+  const path = findComparePathAtPoint(canvasX, canvasY);
+  if (path) return { kind: 'path', path };
+  const link = findCompareLinkAtPoint(canvasX, canvasY);
+  if (link) return { kind: 'link', link };
+  return null;
+}
+
+function buildCompareTooltipHtml(selection: CompareSelection): string {
+  const matchLabel = (matchType: CompareLinkClassified['matchType']) =>
+    matchType === 'common' ? 'Common' : matchType === 'original-only' ? 'Original only' : 'Updated only';
+
+  if (selection.kind === 'node') {
+    const node = selection.node.original || selection.node.updated!;
+    return `<div class="map-tooltip-name">${escapeHtml(node.name)}</div><div class="map-tooltip-bot">${matchLabel(selection.node.matchType)}</div>`;
+  }
+
+  if (selection.kind === 'link') {
+    const cl = selection.link;
+    const typeName = COMPARE_LINK_TYPE_NAMES[cl.link.type] || String(cl.link.type);
+    return `<div class="map-tooltip-name">${escapeHtml(cl.fromNode.name)} &rarr; ${escapeHtml(cl.toNode.name)}</div>`
+      + `<div class="map-tooltip-bot">Link ${cl.link.node_id}&rarr;${cl.link.to_node_id} &middot; ${escapeHtml(typeName)} &middot; ${matchLabel(cl.matchType)}</div>`;
+  }
+
+  const cp = selection.path;
+  const [fromId, toId] = cp.key.split('-').map(Number);
+  const fromNode = getCompareNodeById(cp.source, fromId);
+  const toNode = getCompareNodeById(cp.source, toId);
+  const waypoints = getComparePathWaypoints(cp);
+  const fromName = fromNode ? escapeHtml(fromNode.name) : `#${fromId}`;
+  const toName = toNode ? escapeHtml(toNode.name) : `#${toId}`;
+  return `<div class="map-tooltip-name">${fromName} &rArr; ${toName}</div>`
+    + `<div class="map-tooltip-bot">Path ${cp.key} &middot; ${waypoints ? waypoints.length : 0} waypoints &middot; ${matchLabel(cp.matchType)}</div>`;
+}
+
 // ── Compare Event Handlers ────────────────────────────────────────────────
 
+$comparePickOriginalBtn?.addEventListener('click', () => { void pickCompareFolder('original'); });
+$comparePickUpdatedBtn?.addEventListener('click', () => { void pickCompareFolder('updated'); });
 $compareLoadBtn?.addEventListener('click', () => { void loadCompareDatasets(); });
+
+// Pre-fill folder pickers from the bundled sql export/ folders, if present.
+void prefillCompareFolders();
 
 async function connectCompareMysql(): Promise<void> {
   if (!$compareMysqlHost || !$compareMysqlPort || !$compareMysqlUser || !$compareMysqlPass || !$compareMysqlDb) return;
@@ -7323,6 +8078,8 @@ async function loadCompareFromMysql(): Promise<void> {
     compareDataSource = 'mysql';
     compareOriginalPaths = null;
     compareUpdatedPaths = null;
+    compareSelection = null;
+    clearComparePathBoundsCache();
     buildCompareMatchData();
     if ($compareMysqlStatus) showResult($compareMysqlStatus, true, `Loaded ${dataset.nodes.length} nodes, ${dataset.links.length} links`);
     if ($compareStatusText) {
@@ -7330,6 +8087,7 @@ async function loadCompareFromMysql(): Promise<void> {
     }
     renderCompareStats();
     renderCompareCanvas();
+    renderCompareDetail();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if ($compareMysqlStatus) showResult($compareMysqlStatus, false, `Error: ${msg}`);
@@ -7344,22 +8102,42 @@ $compareMysqlDisconnectBtn?.addEventListener('click', () => { void disconnectCom
 $compareMysqlLoadBtn?.addEventListener('click', () => { void loadCompareFromMysql(); });
 
 // Continent selector
+const $compareExtraSelect = $<HTMLSelectElement>('compare-extra-select');
+
+function selectCompareView(mapId: number): void {
+  compareSelectedContinent = mapId;
+  compareZoom = COMPARE_MIN_ZOOM;
+  comparePanX = 0;
+  comparePanY = 0;
+  compareSelection = null;
+  recomputeCompareAutoFitBounds();
+  preloadMapImage(mapId);
+  syncCompareViewState();
+  renderCompareCanvas();
+  renderCompareStats();
+  renderCompareDetail();
+}
+
 document.querySelectorAll<HTMLButtonElement>('.compare-continent-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.compare-continent-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
-    compareSelectedContinent = Number(btn.dataset.continent ?? 0);
-    compareZoom = COMPARE_MIN_ZOOM;
-    comparePanX = 0;
-    comparePanY = 0;
-    compareSelectedNode = null;
-    preloadMapImage(compareSelectedContinent);
-    syncCompareViewState();
-    renderCompareCanvas();
-    renderCompareStats();
-    renderCompareNodeDetail();
+    if ($compareExtraSelect) $compareExtraSelect.value = '';
+    selectCompareView(Number(btn.dataset.continent ?? 0));
   });
 });
+
+// Dropdown for every other in-game map present in the compared datasets.
+if ($compareExtraSelect) {
+  populateExtraMapSelect($compareExtraSelect);
+  $compareExtraSelect.addEventListener('change', () => {
+    if (!$compareExtraSelect.value) return;
+    const id = Number($compareExtraSelect.value);
+    if (Number.isNaN(id)) return;
+    document.querySelectorAll('.compare-continent-btn').forEach(b => b.classList.remove('active'));
+    selectCompareView(id);
+  });
+}
 
 // Layer toggles
 [$compareShowOriginal, $compareShowUpdated, $compareShowCommon,
@@ -7429,11 +8207,9 @@ window.addEventListener('mousemove', (e: MouseEvent) => {
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       if (cx >= 0 && cy >= 0 && cx <= rect.width && cy <= rect.height) {
-        const hit = findCompareNodeAtPoint(cx, cy);
+        const hit = findCompareSelectionAtPoint(cx, cy);
         if (hit) {
-          const node = hit.original || hit.updated!;
-          let label = hit.matchType === 'common' ? 'Common' : hit.matchType === 'original-only' ? 'Original only' : 'Updated only';
-          $compareTooltip.innerHTML = `<div class="map-tooltip-name">${escapeHtml(node.name)}</div><div class="map-tooltip-bot">${label}</div>`;
+          $compareTooltip.innerHTML = buildCompareTooltipHtml(hit);
           $compareTooltip.style.left = `${cx + 16}px`;
           $compareTooltip.style.top = `${cy + 16}px`;
           $compareTooltip.classList.remove('hidden');
@@ -7454,7 +8230,7 @@ window.addEventListener('mousemove', (e: MouseEvent) => {
   if (Math.abs(dx) > 3 || Math.abs(dy) > 3) compareSuppressClick = true;
 
   if (!$compareCanvas) return;
-  const bounds = CONTINENT_BOUNDS[compareSelectedContinent];
+  const bounds = getActiveCompareBounds();
   if (!bounds) return;
   const W = $compareCanvas.width || $compareCanvas.clientWidth;
   const H = $compareCanvas.height || $compareCanvas.clientHeight;
@@ -7478,14 +8254,13 @@ $compareCanvas?.addEventListener('mouseleave', () => {
   if ($compareCanvas && !compareDragState) $compareCanvas.style.cursor = 'default';
 });
 
-// Click to select node
+// Click to select a node, link, or path
 $compareCanvas?.addEventListener('click', (e: MouseEvent) => {
   if (compareSuppressClick) return;
   const rect = $compareCanvas!.getBoundingClientRect();
-  const hit = findCompareNodeAtPoint(e.clientX - rect.left, e.clientY - rect.top);
-  compareSelectedNode = hit;
+  compareSelection = findCompareSelectionAtPoint(e.clientX - rect.left, e.clientY - rect.top);
   renderCompareCanvas();
-  renderCompareNodeDetail();
+  renderCompareDetail();
 });
 
 // Tab activation

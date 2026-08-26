@@ -853,6 +853,10 @@ body {
   visibility: hidden;
 }
 
+.fixed {
+  position: fixed;
+}
+
 .mb-2 {
   margin-bottom: 0.5rem;
 }

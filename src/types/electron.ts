@@ -419,6 +419,7 @@ export type IpcChannels = {
 
   // Travel Node Compare operations
   'compare:getAvailableDatasets': () => CompareDatasetInfo[];
+  'compare:selectFolder': () => CompareDatasetInfo | null;
   'compare:parseTravelNodes': (datasetPath: string) => CompareTravelNodeDataset;
   'compare:parseTravelPaths': (datasetPath: string) => CompareTravelPathSet;
   'compare:connect': (config: DbConfig) => DbConnectionState;

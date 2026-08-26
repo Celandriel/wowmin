@@ -1137,6 +1137,9 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           <button class="map-continent-btn" data-continent="1">Kalimdor</button>
           <button class="map-continent-btn" data-continent="530">Outland</button>
           <button class="map-continent-btn" data-continent="571">Northrend</button>
+          <select id="map-extra-select" class="map-continent-select" title="Other in-game maps with travel nodes (dungeons, raids, battlegrounds…)">
+            <option value="">More maps…</option>
+          </select>
         </div>
         <div class="map-canvas-wrapper">
           <div class="map-zoom-controls">
@@ -1304,7 +1307,25 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           <div class="card">
             <div class="card-header"><h3>Datasets</h3></div>
             <div class="card-body">
-              <button id="compare-load-btn" class="btn btn-accent" style="width:100%">Load from sql export/</button>
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px">Pick a folder for each side, then compare. Each folder should contain the <code>playerbots_travelnode*.sql</code> exports.</div>
+
+              <div class="compare-folder-pick">
+                <div class="compare-folder-pick-label">
+                  <span class="compare-legend-dot compare-dot-original"></span> Original (Set A)
+                </div>
+                <button id="compare-pick-original-btn" class="btn btn-tiny" style="width:100%">Choose folder…</button>
+                <div id="compare-original-path" class="compare-folder-path" title="">No folder selected</div>
+              </div>
+
+              <div class="compare-folder-pick" style="margin-top:8px">
+                <div class="compare-folder-pick-label">
+                  <span class="compare-legend-dot compare-dot-updated"></span> Updated (Set B)
+                </div>
+                <button id="compare-pick-updated-btn" class="btn btn-tiny" style="width:100%">Choose folder…</button>
+                <div id="compare-updated-path" class="compare-folder-path" title="">No folder selected</div>
+              </div>
+
+              <button id="compare-load-btn" class="btn btn-accent" style="width:100%;margin-top:8px" disabled>Load &amp; Compare</button>
               <div id="compare-load-status" class="action-result" style="margin-top:6px"></div>
 
               <hr style="border-color:rgba(255,255,255,0.08);margin:10px 0" />
@@ -1383,10 +1404,10 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           </div>
 
           <div class="card" style="margin-top:10px">
-            <div class="card-header"><h3>Selected Node</h3></div>
+            <div class="card-header"><h3>Selection</h3></div>
             <div class="card-body">
               <div id="compare-node-detail" class="compare-node-detail">
-                <p class="placeholder">Click a node on the map</p>
+                <p class="placeholder">Click a node, link, or path on the map</p>
               </div>
             </div>
           </div>
@@ -1400,6 +1421,9 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           <button class="compare-continent-btn" data-continent="1">Kalimdor</button>
           <button class="compare-continent-btn" data-continent="530">Outland</button>
           <button class="compare-continent-btn" data-continent="571">Northrend</button>
+          <select id="compare-extra-select" class="map-continent-select" title="Other in-game maps with travel nodes (dungeons, raids, battlegrounds…)">
+            <option value="">More maps…</option>
+          </select>
         </div>
         <div class="compare-canvas-wrapper">
           <div class="compare-zoom-controls">

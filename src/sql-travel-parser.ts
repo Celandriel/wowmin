@@ -124,6 +124,17 @@ export function parseDatasetDirectory(dirPath: string): CompareTravelNodeDataset
   };
 }
 
+/** Inspect a single arbitrary directory and report which travel-node files it contains. */
+export function inspectDatasetDirectory(dirPath: string): CompareDatasetInfo {
+  return {
+    name: path.basename(dirPath),
+    path: dirPath,
+    hasNodes: findNodeFile(dirPath) !== null,
+    hasLinks: findLinkFile(dirPath) !== null,
+    hasPaths: findPathFile(dirPath) !== null,
+  };
+}
+
 export function discoverDatasets(baseDir: string): CompareDatasetInfo[] {
   if (!fs.existsSync(baseDir)) return [];
 

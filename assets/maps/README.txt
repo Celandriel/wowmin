@@ -30,3 +30,16 @@ Notes:
   - Some patched clients contain unreadable patch archives or corrupt minimap tiles; the extractor skips those when possible and still builds the JPGs
 
 If no image is found a plain colour background + coordinate grid is shown instead.
+
+Instance / dungeon / raid / battleground maps
+---------------------------------------------
+The "More maps…" dropdown on the Map and Compare tabs can show travel nodes for
+the other in-game maps too. To generate real minimap backdrops for those:
+
+  npm run extract:instances -- --source "/path/to/WoW 3.3.5a/Data"
+
+This stitches each map's minimap tiles to <mapId>.jpg here and writes the
+projection bounds to renderer/scripts/utils/instance-bounds.generated.ts.
+Only maps whose minimaps use the standard ADT tile grid are produced (≈55 maps,
+incl. all WotLK dungeons/raids); a few classic/TBC dungeons exist only as
+WMO-local minimaps that can't be georeferenced and stay on the auto-fit graph.

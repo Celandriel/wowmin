@@ -90,6 +90,8 @@ const electronAPI = {
   compare: {
     getAvailableDatasets: (): Promise<CompareDatasetInfo[]> =>
       ipcRenderer.invoke('compare:getAvailableDatasets'),
+    selectFolder: (): Promise<CompareDatasetInfo | null> =>
+      ipcRenderer.invoke('compare:selectFolder'),
     parseTravelNodes: (datasetPath: string): Promise<CompareTravelNodeDataset> =>
       ipcRenderer.invoke('compare:parseTravelNodes', datasetPath),
     parseTravelPaths: (datasetPath: string): Promise<CompareTravelPathSet> =>

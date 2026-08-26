@@ -31,9 +31,6 @@ export function showResult(el: HTMLElement, ok: boolean, text: string): void {
 export const MAP_NAMES: Record<number, string> = {
   0: 'Eastern Kingdoms',
   1: 'Kalimdor',
-  13: 'Test',
-  25: 'Scott Test',
-  29: 'CashTest',
   30: 'Alterac Valley',
   33: 'Shadowfang Keep',
   34: 'Stormwind Stockade',

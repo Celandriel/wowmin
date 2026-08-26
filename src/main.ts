@@ -6,7 +6,7 @@ import { ConfigStore } from './config-store';
 import { getDbService, DatabaseService } from './database/db-service';
 import { SoapConfig, SoapResult, ConnectionProfile, DbConfig, DbConnectionState, QueryResult, FieldInfo, UpdateCheckResult, EntityMediaPreviewRequest, EntityMediaPreviewResult, LogMonitorConfig, LogMonitorInspectionResult, LogMonitorFileTailResult, MapPlayerPosition, MapBotWaypointRequest, MapBotWaypoint, CharacterInventoryResult, CharacterInventoryItemRow, EconomyOverview, EconomyCharacterGoldResult, EconomyAuctionRow, EconomyMarketSummaryRow, TravelNode, TravelNodeLink, TravelNodesRequest, TravelNodeLinksRequest, CompareDatasetInfo, CompareTravelNodeDataset, CompareTravelNode, CompareTravelNodeLink, CompareTravelPathSet } from './types/electron';
 import { inspectRemoteLogs, readRemoteLogTail } from './log-monitor-service';
-import { discoverDatasets, parseDatasetDirectory, parsePathsFromDirectory } from './sql-travel-parser';
+import { discoverDatasets, parseDatasetDirectory, parsePathsFromDirectory, inspectDatasetDirectory } from './sql-travel-parser';
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -1361,6 +1361,19 @@ function getSqlExportBaseDir(): string {
 
 ipcMain.handle('compare:getAvailableDatasets', (): CompareDatasetInfo[] => {
   return discoverDatasets(getSqlExportBaseDir());
+});
+
+ipcMain.handle('compare:selectFolder', async (): Promise<CompareDatasetInfo | null> => {
+  const options: Electron.OpenDialogOptions = {
+    title: 'Select a folder containing playerbots_travelnode SQL exports',
+    properties: ['openDirectory'],
+    defaultPath: getSqlExportBaseDir(),
+  };
+  const result = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return inspectDatasetDirectory(result.filePaths[0]);
 });
 
 ipcMain.handle('compare:parseTravelNodes', (_event, datasetPath: string): CompareTravelNodeDataset => {
