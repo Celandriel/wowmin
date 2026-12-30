@@ -1395,6 +1395,20 @@ SELECT * FROM creature_template WHERE entry = 1;" spellcheck="false"></textarea>
           </div>
 
           <div class="card" style="margin-top:10px">
+            <div class="card-header"><h3>Link / Path Types</h3></div>
+            <div class="card-body">
+              <div class="compare-type-hint">Applies to the link and path layers above. Counts are links on this map.</div>
+              <div id="compare-type-filter" class="compare-type-filter">
+                <p class="placeholder">Load datasets to filter by type</p>
+              </div>
+              <div class="compare-type-actions">
+                <button type="button" id="compare-types-all-btn" class="btn btn-tiny" disabled>All</button>
+                <button type="button" id="compare-types-none-btn" class="btn btn-tiny" disabled>None</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:10px">
             <div class="card-header"><h3>Statistics</h3></div>
             <div class="card-body">
               <div id="compare-stats" class="compare-stats">

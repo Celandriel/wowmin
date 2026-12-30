@@ -6492,6 +6492,8 @@ interface CompareLinkClassified {
   link: CompareTravelNodeLink;
   source: 'original' | 'updated';
   matchType: 'original-only' | 'updated-only' | 'common';
+  /** Type of the matching link in the other dataset (common links only). */
+  otherType?: number;
   // For rendering: resolve the actual node positions from the source dataset
   fromNode: CompareTravelNode;
   toNode: CompareTravelNode;
@@ -6539,6 +6541,13 @@ let compareSelection: CompareSelection | null = null;
 let compareClassificationVersion = 0;
 let compareVisibleLinksMemo: { key: string; links: CompareLinkClassified[] } | null = null;
 let compareVisiblePathsMemo: { key: string; paths: ComparePathClassified[] } | null = null;
+
+// Link/path type filter. Hidden types are stored, so a type first seen in a later load starts visible.
+const compareHiddenTypes = new Set<number>();
+/** Classified link per "source:from-to". Path rows have no type, so they take it from here. */
+let compareLinkByKey = new Map<string, CompareLinkClassified>();
+/** Filter entry for paths that have no matching link row. */
+const COMPARE_TYPE_NO_LINK = -1;
 
 // Path data (loaded lazily)
 let compareOriginalPaths: CompareTravelPathSet | null = null;
@@ -6593,6 +6602,9 @@ const $compareShowCommonPaths = $<HTMLInputElement>('compare-show-common-paths')
 const $compareShowOriginalPaths = $<HTMLInputElement>('compare-show-original-paths');
 const $compareShowUpdatedPaths = $<HTMLInputElement>('compare-show-updated-paths');
 const $compareShowNames = $<HTMLInputElement>('compare-show-names');
+const $compareTypeFilter = $<HTMLElement>('compare-type-filter');
+const $compareTypesAllBtn = $<HTMLButtonElement>('compare-types-all-btn');
+const $compareTypesNoneBtn = $<HTMLButtonElement>('compare-types-none-btn');
 const $compareStats = $<HTMLElement>('compare-stats');
 const $compareNodeDetail = $<HTMLElement>('compare-node-detail');
 const $compareStatusText = $<HTMLElement>('compare-status-text');
@@ -6724,6 +6736,21 @@ function buildCompareMatchData(): void {
     if (key) updLinkKeys.add(key);
   }
 
+  // Link types per direction, in updated-ID space, to spot links whose type changed
+  const updTypeByDirection = new Map<string, number>();
+  for (const link of compareUpdatedDataset.links) {
+    updTypeByDirection.set(`${link.node_id}-${link.to_node_id}`, link.type);
+  }
+  const origTypeByDirection = new Map<string, number>();
+  for (const link of compareOriginalDataset.links) {
+    const from = origIdToUpdId.get(link.node_id);
+    const to = origIdToUpdId.get(link.to_node_id);
+    if (from !== undefined && to !== undefined) origTypeByDirection.set(`${from}-${to}`, link.type);
+  }
+  // Common links match in either direction, so fall back to the reverse row.
+  const typeForDirection = (types: Map<string, number>, from?: number, to?: number): number | undefined =>
+    types.get(`${from}-${to}`) ?? types.get(`${to}-${from}`);
+
   compareClassifiedLinks = [];
 
   // Classify original links
@@ -6733,7 +6760,10 @@ function buildCompareMatchData(): void {
     if (!from || !to) continue;
     const key = linkCanonicalKey(link.node_id, link.to_node_id, 'original');
     const matchType = key && updLinkKeys.has(key) ? 'common' : 'original-only';
-    compareClassifiedLinks.push({ link, source: 'original', matchType, fromNode: from, toNode: to });
+    const otherType = matchType === 'common'
+      ? typeForDirection(updTypeByDirection, origIdToUpdId.get(link.node_id), origIdToUpdId.get(link.to_node_id))
+      : undefined;
+    compareClassifiedLinks.push({ link, source: 'original', matchType, otherType, fromNode: from, toNode: to });
   }
 
   // Classify updated links
@@ -6748,14 +6778,19 @@ function buildCompareMatchData(): void {
     if (!from || !to) continue;
     const key = linkCanonicalKey(link.node_id, link.to_node_id, 'updated');
     const matchType = key && origLinkKeys.has(key) ? 'common' : 'updated-only';
-    compareClassifiedLinks.push({ link, source: 'updated', matchType, fromNode: from, toNode: to });
+    const otherType = matchType === 'common'
+      ? typeForDirection(origTypeByDirection, link.node_id, link.to_node_id)
+      : undefined;
+    compareClassifiedLinks.push({ link, source: 'updated', matchType, otherType, fromNode: from, toNode: to });
   }
 
   // Group links by continent
   invalidateCompareVisibleSets();
 
   compareLinksByContinent = new Map();
+  compareLinkByKey = new Map();
   for (const cl of compareClassifiedLinks) {
+    compareLinkByKey.set(`${cl.source}:${cl.link.node_id}-${cl.link.to_node_id}`, cl);
     const list = compareLinksByContinent.get(cl.fromNode.map_id) || [];
     list.push(cl);
     compareLinksByContinent.set(cl.fromNode.map_id, list);
@@ -6900,6 +6935,7 @@ async function loadCompareDatasets(): Promise<void> {
     }
 
     renderCompareStats();
+    renderCompareTypeFilter();
     renderCompareCanvas();
     renderCompareDetail();
   } catch (err) {
@@ -6955,6 +6991,7 @@ async function loadComparePaths(source: 'original' | 'updated'): Promise<void> {
     if (statusEl) showResult(statusEl, false, `Error loading ${source} paths: ${msg}`);
   } finally {
     comparePathsLoading = false;
+    renderCompareTypeFilter();
     renderCompareCanvas();
   }
 }
@@ -7044,6 +7081,100 @@ function buildComparePathClassification(): void {
     comparePathsByContinent.set(mapId, list);
   }
 }
+
+// ── Compare Type Filter ───────────────────────────────────────────────────
+
+/** Types a link counts as: its own, plus the other dataset's type when the two differ. */
+function compareLinkTypes(cl: CompareLinkClassified): number[] {
+  return cl.otherType === undefined || cl.otherType === cl.link.type
+    ? [cl.link.type]
+    : [cl.link.type, cl.otherType];
+}
+
+function comparePathTypes(cp: ComparePathClassified): number[] {
+  const link = compareLinkByKey.get(`${cp.source}:${cp.key}`);
+  return link ? compareLinkTypes(link) : [COMPARE_TYPE_NO_LINK];
+}
+
+function isCompareTypeShown(types: number[]): boolean {
+  return types.some(type => !compareHiddenTypes.has(type));
+}
+
+function compareTypeName(type: number): string {
+  if (type === COMPARE_TYPE_NO_LINK) return 'no link row';
+  return COMPARE_LINK_TYPE_NAMES[type] || `unknown (${type})`;
+}
+
+/** Plain-text type for tooltips; shows both types when the datasets disagree. */
+function compareLinkTypeText(cl: CompareLinkClassified): string {
+  const types = compareLinkTypes(cl);
+  if (types.length === 1) return compareTypeName(types[0]);
+  const [original, updated] = cl.source === 'original' ? types : [types[1], types[0]];
+  return `${compareTypeName(original)} (Original) / ${compareTypeName(updated)} (Updated)`;
+}
+
+/** One checkbox per type in the loaded data, with its link count on the active map. */
+function renderCompareTypeFilter(): void {
+  if (!$compareTypeFilter || !compareOriginalDataset || !compareUpdatedDataset) return;
+
+  const counts = new Map<number, number>();
+  for (const cl of compareClassifiedLinks) {
+    const counted = cl.fromNode.map_id === compareSelectedContinent
+      && !(cl.matchType === 'common' && cl.source === 'updated');
+    for (const type of compareLinkTypes(cl)) counts.set(type, (counts.get(type) ?? 0) + (counted ? 1 : 0));
+  }
+  if (compareOriginalPaths || compareUpdatedPaths) {
+    for (const cp of compareClassifiedPaths) {
+      if (compareLinkByKey.has(`${cp.source}:${cp.key}`)) continue;
+      const waypoints = getComparePathWaypoints(cp);
+      if (!waypoints) continue;
+      const counted = waypoints[0].map_id === compareSelectedContinent
+        && !(cp.matchType === 'common' && cp.source === 'updated');
+      counts.set(COMPARE_TYPE_NO_LINK, (counts.get(COMPARE_TYPE_NO_LINK) ?? 0) + (counted ? 1 : 0));
+    }
+  }
+
+  // Keep "no link row" last.
+  const order = (type: number) => (type === COMPARE_TYPE_NO_LINK ? Infinity : type);
+  const types = [...counts.keys()].sort((a, b) => (order(a) < order(b) ? -1 : 1));
+
+  $compareTypeFilter.innerHTML = types.length === 0
+    ? '<p class="placeholder">No links in the loaded data</p>'
+    : types.map(type => `
+      <label class="auto-refresh-toggle">
+        <input type="checkbox" data-compare-type="${type}"${compareHiddenTypes.has(type) ? '' : ' checked'} />
+        ${escapeHtml(compareTypeName(type))}
+        <span class="compare-type-count">${counts.get(type)!.toLocaleString()}</span>
+      </label>`).join('');
+  if ($compareTypesAllBtn) $compareTypesAllBtn.disabled = types.length === 0;
+  if ($compareTypesNoneBtn) $compareTypesNoneBtn.disabled = types.length === 0;
+}
+
+function onCompareTypeFilterChanged(): void {
+  invalidateCompareVisibleSets();
+  renderCompareCanvas();
+}
+
+function setAllCompareTypes(shown: boolean): void {
+  $compareTypeFilter?.querySelectorAll<HTMLInputElement>('[data-compare-type]').forEach((input) => {
+    input.checked = shown;
+    const type = Number(input.dataset.compareType);
+    if (shown) compareHiddenTypes.delete(type);
+    else compareHiddenTypes.add(type);
+  });
+  onCompareTypeFilterChanged();
+}
+
+$compareTypeFilter?.addEventListener('change', (e) => {
+  const input = e.target as HTMLInputElement;
+  if (input.dataset.compareType === undefined) return;
+  const type = Number(input.dataset.compareType);
+  if (input.checked) compareHiddenTypes.delete(type);
+  else compareHiddenTypes.add(type);
+  onCompareTypeFilterChanged();
+});
+$compareTypesAllBtn?.addEventListener('click', () => setAllCompareTypes(true));
+$compareTypesNoneBtn?.addEventListener('click', () => setAllCompareTypes(false));
 
 // ── Compare Stats Panel ───────────────────────────────────────────────────
 
@@ -7254,6 +7385,9 @@ function buildCompareLinkDetailHtml(cl: CompareLinkClassified): string {
 
   html += `<div class="detail-section"><strong>playerbots_travelnode_link</strong></div>`;
   html += `<div><span class="detail-label">type: </span>${compareLinkTypeLabel(l.type)}</div>`;
+  if (cl.otherType !== undefined && cl.otherType !== l.type) {
+    html += `<div><span class="detail-label">type in ${compareSourceLabel(cl.source === 'original' ? 'updated' : 'original')}: </span>${compareLinkTypeLabel(cl.otherType)}</div>`;
+  }
   html += `<div><span class="detail-label">object: </span>${l.object}</div>`;
   html += `<div><span class="detail-label">distance: </span>${l.distance.toFixed(2)}</div>`;
   html += `<div><span class="detail-label">swim_distance: </span>${l.swim_distance.toFixed(2)}</div>`;
@@ -7323,6 +7457,7 @@ function buildComparePathDetailHtml(cp: ComparePathClassified): string {
 
   const link = findCompareClassifiedLink(cp.source, fromId, toId);
   if (link) {
+    html += `<div><span class="detail-label">type: </span>${escapeHtml(compareLinkTypeText(link))}</div>`;
     html += `<div><span class="detail-label">link: </span><button type="button" class="compare-jump" ${compareJumpLinkAttrs(link)}>select link row</button></div>`;
   }
 
@@ -7474,6 +7609,7 @@ function getCompareVisibleLinks(): CompareLinkClassified[] {
 
   const links = compareLinksByContinent.get(compareSelectedContinent) || [];
   const visible = links.filter((cl) => {
+    if (!isCompareTypeShown(compareLinkTypes(cl))) return false;
     // Common links exist on both sides; only the original copy is drawn.
     if (cl.matchType === 'common') return showCommon && cl.source === 'original';
     if (cl.matchType === 'original-only') return showOrig;
@@ -7498,6 +7634,7 @@ function getCompareVisiblePaths(): ComparePathClassified[] {
   if (compareClassifiedPaths.length > 0) {
     const list = comparePathsByContinent.get(compareSelectedContinent) || [];
     const visible = list.filter((cp) => {
+      if (!isCompareTypeShown(comparePathTypes(cp))) return false;
       if (cp.matchType === 'common') return showCommon && cp.source === 'original';
       if (cp.matchType === 'original-only') return showOrig;
       return showUpd;
@@ -7514,7 +7651,8 @@ function getCompareVisiblePaths(): ComparePathClassified[] {
       const waypoints = set[key];
       if (!waypoints || waypoints.length < 2) continue;
       if (waypoints[0].map_id !== compareSelectedContinent) continue;
-      out.push({ key, source, matchType: source === 'original' ? 'original-only' : 'updated-only' });
+      const entry: ComparePathClassified = { key, source, matchType: source === 'original' ? 'original-only' : 'updated-only' };
+      if (isCompareTypeShown(comparePathTypes(entry))) out.push(entry);
     }
   };
   if (showOrig) collect(compareOriginalPaths, 'original');
@@ -7997,7 +8135,7 @@ function buildCompareTooltipHtml(selection: CompareSelection): string {
 
   if (selection.kind === 'link') {
     const cl = selection.link;
-    const typeName = COMPARE_LINK_TYPE_NAMES[cl.link.type] || String(cl.link.type);
+    const typeName = compareLinkTypeText(cl);
     return `<div class="map-tooltip-name">${escapeHtml(cl.fromNode.name)} &rarr; ${escapeHtml(cl.toNode.name)}</div>`
       + `<div class="map-tooltip-bot">Link ${cl.link.node_id}&rarr;${cl.link.to_node_id} &middot; ${escapeHtml(typeName)} &middot; ${matchLabel(cl.matchType)}</div>`;
   }
@@ -8007,10 +8145,12 @@ function buildCompareTooltipHtml(selection: CompareSelection): string {
   const fromNode = getCompareNodeById(cp.source, fromId);
   const toNode = getCompareNodeById(cp.source, toId);
   const waypoints = getComparePathWaypoints(cp);
+  const link = compareLinkByKey.get(`${cp.source}:${cp.key}`);
+  const typeName = link ? compareLinkTypeText(link) : compareTypeName(COMPARE_TYPE_NO_LINK);
   const fromName = fromNode ? escapeHtml(fromNode.name) : `#${fromId}`;
   const toName = toNode ? escapeHtml(toNode.name) : `#${toId}`;
   return `<div class="map-tooltip-name">${fromName} &rArr; ${toName}</div>`
-    + `<div class="map-tooltip-bot">Path ${cp.key} &middot; ${waypoints ? waypoints.length : 0} waypoints &middot; ${matchLabel(cp.matchType)}</div>`;
+    + `<div class="map-tooltip-bot">Path ${cp.key} &middot; ${escapeHtml(typeName)} &middot; ${waypoints ? waypoints.length : 0} waypoints &middot; ${matchLabel(cp.matchType)}</div>`;
 }
 
 // ── Compare Event Handlers ────────────────────────────────────────────────
@@ -8086,6 +8226,7 @@ async function loadCompareFromMysql(): Promise<void> {
       $compareStatusText.textContent = `${dataset.name} (MySQL): ${dataset.nodes.length} nodes, ${dataset.links.length} links`;
     }
     renderCompareStats();
+    renderCompareTypeFilter();
     renderCompareCanvas();
     renderCompareDetail();
   } catch (err) {
@@ -8115,6 +8256,7 @@ function selectCompareView(mapId: number): void {
   syncCompareViewState();
   renderCompareCanvas();
   renderCompareStats();
+  renderCompareTypeFilter();
   renderCompareDetail();
 }
 

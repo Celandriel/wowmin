@@ -3775,6 +3775,10 @@ tbody tr:hover { background: var(--tint-accent-05); }
 .compare-dot-original { background: rgba(255, 100, 80, 0.9); }
 .compare-dot-updated  { background: rgba(80, 220, 255, 0.9); }
 .compare-dot-common   { background: rgba(255, 220, 50, 0.9); }
+.compare-type-hint { font-size: 11px; color: var(--text-muted); margin-bottom: 8px; }
+.compare-type-filter { display: flex; flex-direction: column; gap: 6px; }
+.compare-type-count { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.compare-type-actions { display: flex; gap: 6px; margin-top: 8px; }
 .compare-folder-pick-label {
   font-size: 12px;
   font-weight: 600;
